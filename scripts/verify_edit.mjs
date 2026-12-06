@@ -62,32 +62,69 @@ const NUMERIC_FACT_REGEX =
 
 const KOREAN_PARTICLES_REGEX = /(?:에서는|으로는|까지는|부터는|은|는|이|가|을|를|의|에|로|으로|와|과|도|만|까지|부터)$/;
 
-const BOUND_CONFLICTS = {
-  최대: ['최소', '하한'],
-  최소: ['최대', '상한'],
-  상한: ['하한', '최소'],
-  하한: ['상한', '최대'],
-  이상: ['이하', '미만', '초과'],
-  초과: ['이하', '미만', '이상'],
-  이하: ['이상', '초과', '미만'],
-  미만: ['이상', '초과', '이하'],
-  이전: ['이후'],
-  이후: ['이전'],
+// Canonical numeric bound operators: >= (gte), <= (lte), > (gt), < (lt), before, after
+const PREFIX_BOUND_OP = {
+  최소: 'gte',
+  하한: 'gte',
+  적어도: 'gte',
+  최대: 'lte',
+  상한: 'lte',
+};
+
+const SUFFIX_BOUND_OP = {
+  이상: 'gte',
+  이하: 'lte',
+  이내: 'lte',
+  초과: 'gt',
+  미만: 'lt',
+  이전: 'before',
+  이후: 'after',
+};
+
+const BOUND_OP_LABELS = {
+  gte: '≥(이상/최소)',
+  lte: '≤(이하/최대/까지)',
+  gt: '>(초과)',
+  lt: '<(미만)',
+  before: '이전',
+  after: '이후',
 };
 
 const POLICY_ANTONYM_PAIRS = [
-  { label: '가능↔불가능', pos: /(?<!불)가능/g, neg: /불가능|불가(?=[하합합니됨함.,\s]|$)/g },
-  { label: '허용↔금지', pos: /허용/g, neg: /금지|불허/g },
-  { label: '포함↔제외', pos: /포함/g, neg: /제외/g },
-  { label: '필수↔선택', pos: /필수/g, neg: /선택(?:\s*(?:사항|항목|옵션)|이다|입니다|적)/g },
+  {
+    label: '가능↔불가능',
+    pos: /(?<!불)가능(?!하지\s*않|치\s*않)|수\s*있(?!었)/g,
+    neg: /불가능|불가(?=[하합니됨함.,\s]|$)|가능하지\s*않|가능치\s*않|수\s*없(?!었)/g,
+  },
+  {
+    label: '허용↔금지',
+    pos: /허용(?!하지\s*않|되지\s*않)/g,
+    neg: /금지|불허|허용하지\s*않|허용되지\s*않/g,
+  },
+  {
+    label: '포함↔제외',
+    pos: /포함(?!하지\s*않|되지\s*않)/g,
+    neg: /제외|포함하지\s*않|포함되지\s*않/g,
+  },
+  {
+    label: '필수↔선택',
+    pos: /필수/g,
+    neg: /선택(?:\s*(?:사항|항목|옵션)|이다|입니다|적)/g,
+  },
   { label: '유료↔무료', pos: /유료/g, neg: /무료/g },
   { label: '공개↔비공개', pos: /(?<!비)공개/g, neg: /비공개/g },
-  { label: '지원↔미지원', pos: /(?<!미)지원/g, neg: /미지원/g },
-  { label: '적용↔미적용', pos: /(?<!미)적용/g, neg: /미적용/g },
+  {
+    label: '지원↔미지원',
+    pos: /(?<!미)지원(?!하지\s*않|되지\s*않)/g,
+    neg: /미지원|지원하지\s*않|지원되지\s*않/g,
+  },
+  {
+    label: '적용↔미적용',
+    pos: /(?<!미)적용(?!하지\s*않|되지\s*않)/g,
+    neg: /미적용|적용하지\s*않|적용되지\s*않/g,
+  },
 ];
 
-const PREFIX_BOUND_WORDS = new Set(['최대', '최소', '상한', '하한']);
-const SUFFIX_BOUND_WORDS = new Set(['이상', '이하', '초과', '미만', '이전', '이후']);
 const MODALITY_STOP_STEMS = new Set(['가능', '예정', '검토', '경우', '조건', '제외', '목표', '추정', '미정', '잠정', '일시', '있다', '없다', '된다', '한다']);
 
 function isFactCheckableLine(line) {
@@ -175,11 +212,11 @@ function extractAnchoredNumbers(text) {
 
 function extractNumericBounds(text) {
   const parsed = parseMarkdownLines(text);
-  const boundMap = new Map(); // numToken -> Set(boundWord)
+  const boundMap = new Map(); // numToken -> Set(canonicalOp: 'gte'|'lte'|'gt'|'lt'|'before'|'after')
 
-  const addBound = (num, bound) => {
+  const addBound = (num, op) => {
     if (!boundMap.has(num)) boundMap.set(num, new Set());
-    boundMap.get(num).add(bound);
+    boundMap.get(num).add(op);
   };
 
   for (const line of parsed) {
@@ -192,17 +229,30 @@ function extractNumericBounds(text) {
       const before = body.slice(0, match.index).trim();
       if (before && !/[,.;:!?)\]}]$/.test(before)) {
         const prevWord = normalizeAnchorWord(before.split(/[\s(\[]+/).pop() || '');
-        if (PREFIX_BOUND_WORDS.has(prevWord)) addBound(num, prevWord);
+        if (PREFIX_BOUND_OP[prevWord]) addBound(num, PREFIX_BOUND_OP[prevWord]);
       }
 
-      const after = body.slice(match.index + num.length).trim();
+      const afterRaw = body.slice(match.index + num.length);
+      const after = afterRaw.trim();
+
+      // Directly attached limit particles: "30명까지", "30명까지만" (excluding time spans "부터 ... 까지" and reached-level verbs like "18%까지 급등")
+      if (/^까지(?:만|는|도)?(?:\s|$|[.,!?)\]])/.test(afterRaw)) {
+        const isSpan = /부터/.test(before);
+        const isReachedLevel = /^까지(?:만|는|도)?\s*(?:상승|급등|오르|올랐|올라|치솟|증가|늘어|내려|하락|떨어)/.test(afterRaw);
+        if (!isSpan && !isReachedLevel) {
+          addBound(num, 'lte');
+        }
+      }
+
       if (after) {
         const afterTokens = after.split(/[\s)\]]+/);
         const nextWord = normalizeAnchorWord(afterTokens[0] || '');
-        if (SUFFIX_BOUND_WORDS.has(nextWord)) {
-          addBound(num, nextWord);
-        } else if (/^(?:을|를)?\s*넘(?:을|는|으면|어|기)/.test(after)) {
-          addBound(num, '초과');
+        if (SUFFIX_BOUND_OP[nextWord]) {
+          addBound(num, SUFFIX_BOUND_OP[nextWord]);
+        } else if (/^(?:을|를)?\s*넘(?:을|는|으면|어|기)|^보다\s*(?:많|큰|크|높)/.test(after)) {
+          addBound(num, 'gt');
+        } else if (/^보다\s*(?:적|작|낮)/.test(after)) {
+          addBound(num, 'lt');
         }
       }
     }
@@ -361,21 +411,31 @@ export function verifyEdit(originalText, editedText, options = {}) {
     });
   }
 
-  // 2d. Directional bound inversion, inclusive/exclusive change (이상↔초과, 이하↔미만), and bound deletion (최대 30명 -> 30명)
+  // 2d. Canonical numeric bound comparison (allows equivalent paraphrases like 최대 30명 ↔ 30명 이하/까지만, 최소 30% ↔ 30% 이상;
+  // blocks flips like 이상→초과, 최대→최소, and bound deletions like 최대 30명→30명)
   const origBounds = extractNumericBounds(originalText);
   const editBounds = extractNumericBounds(editedText);
   const boundIssues = [];
-  for (const [num, origBoundSet] of origBounds.entries()) {
+  for (const [num, origOpSet] of origBounds.entries()) {
     if (!editNumSet.has(num)) continue; // already reported by MISSING_FACT_OR_CODE
-    const editBoundSet = editBounds.get(num) || new Set();
-    for (const origBound of origBoundSet) {
-      if (editBoundSet.has(origBound)) continue;
-      const conflicts = BOUND_CONFLICTS[origBound] || [];
-      const hitConflict = conflicts.find((c) => editBoundSet.has(c) && !origBoundSet.has(c));
-      if (hitConflict) {
-        boundIssues.push({ token: num, before: origBound, after: hitConflict, kind: 'changed' });
+    const editOpSet = editBounds.get(num) || new Set();
+    for (const origOp of origOpSet) {
+      if (editOpSet.has(origOp)) continue;
+      const newOps = [...editOpSet].filter((op) => !origOpSet.has(op));
+      if (newOps.length > 0) {
+        boundIssues.push({
+          token: num,
+          before: BOUND_OP_LABELS[origOp] || origOp,
+          after: BOUND_OP_LABELS[newOps[0]] || newOps[0],
+          kind: 'changed',
+        });
       } else {
-        boundIssues.push({ token: num, before: origBound, after: '(삭제)', kind: 'dropped' });
+        boundIssues.push({
+          token: num,
+          before: BOUND_OP_LABELS[origOp] || origOp,
+          after: '(삭제)',
+          kind: 'dropped',
+        });
       }
     }
   }

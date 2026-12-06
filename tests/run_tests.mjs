@@ -308,3 +308,22 @@ test('20. [v1.2.3 Inclusive/Exclusive Bounds, Bound Deletion, Antonym Flips] Cat
   assert.equal(antonym.passed, false);
   assert.ok(antonym.errors.some((e) => e.code === 'BOUND_OR_POLARITY_FLIP'));
 });
+
+test('21. [v1.2.4 Canonical Bounds & Analytic Negation] Allows equivalent paraphrases (이상↔최소, 최대↔이하/까지) and catches 가능하지 않다', () => {
+  const validParaphrases = [
+    ['30% 이상', '최소 30%'],
+    ['최대 30명', '30명 이하'],
+    ['최대 30명까지 신청할 수 있다', '30명까지만 신청할 수 있다'],
+    ['최소 30명이 필요하다', '30명 이상이 필요하다'],
+    ['30명 이하만 신청 가능하다', '최대 30명까지만 신청 가능하다'],
+  ];
+  for (const [orig, edit] of validParaphrases) {
+    const r = verifyEdit(orig, edit);
+    assert.equal(r.passed, true, `Valid paraphrase "${orig}" -> "${edit}" must PASS, got: ${JSON.stringify(r.errors)}`);
+  }
+
+  // Analytic negation flip: 신청이 가능하다. -> 신청이 가능하지 않다.
+  const analyticNeg = verifyEdit('신청이 가능하다.', '신청이 가능하지 않다.');
+  assert.equal(analyticNeg.passed, false);
+  assert.ok(analyticNeg.errors.some((e) => e.code === 'BOUND_OR_POLARITY_FLIP'));
+});
