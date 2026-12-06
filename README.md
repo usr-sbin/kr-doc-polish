@@ -16,7 +16,21 @@ git clone https://github.com/sungbin3120/kr-doc-polish.git .agents/skills/kr-doc
 
 # Claude Code 경로
 git clone https://github.com/sungbin3120/kr-doc-polish.git .claude/skills/kr-doc-polish
+
+# Cursor 경로
+git clone https://github.com/sungbin3120/kr-doc-polish.git .cursor/skills/kr-doc-polish
 ```
+
+설치 후에는 사용 중인 AI 툴의 호출 기호로 바로 불러오거나, 자연어로 문서 퇴고를 요청하면 자동으로 적용됩니다.
+
+| AI 툴 | 직접 호출 | 예시 프롬프트 |
+| :--- | :--- | :--- |
+| Antigravity | `/kr-doc-polish` | `/kr-doc-polish docs/proposal.md 다듬고 원본이랑 비교해줘` |
+| Claude Code | `/kr-doc-polish` | `/kr-doc-polish README.md 한국어 AI 티 빼줘` |
+| Codex | `$kr-doc-polish` | `$kr-doc-polish blog-draft.md light 모드로 퇴고해줘` |
+| Cursor | `/kr-doc-polish` | `/kr-doc-polish 이 기획서 자연스럽게 다듬어줘` |
+
+모든 프로젝트에서 공통으로 쓰려면 프로젝트 폴더 대신 전역 스킬 경로(`~/.agents/skills/kr-doc-polish` 또는 `~/.claude/skills/kr-doc-polish`)에 클론해 두면 됩니다.
 
 ### 실행 결과 예시
 
