@@ -52,10 +52,11 @@ node ./scripts/verify_edit.mjs <original-file.md> <edited-file.md> [--mode light
 
 (Use `--format diff` for a compact unified `-`/`+` diff, or `--format json` for raw metrics.)
 
-Fix any reported failure before presenting the result:
-* `MISSING_FACT_OR_CODE`: Restore dropped, duplicated-dropped, or altered numbers (including inside Markdown tables), versions, or code tokens.
-* `NUMBER_CONTEXT_SWAP`: Restore swapped number-to-subject bindings (e.g., `평일 30명, 주말 50명`).
-* `BOUND_OR_POLARITY_FLIP`: Restore inverted/changed/dropped bounds (`최대↔최소`, `최대 30명→30명`, `이상↔초과`, `이하↔미만`) or flipped polarity (`수 없다↔수 있다`, `가능↔불가능`, `허용↔금지`).
+Fix any reported failure before presenting the result (`verdict` is `ERROR`, `WARNING`, or `PASS`; `--format markdown` attaches `[검토 필요]` reasons directly under each changed hunk):
+* `MISSING_FACT_OR_CODE`: Restore dropped, duplicated-dropped, or altered numbers (including negative signs `-250만원`, `%p` vs `%`, dates, and Markdown tables), versions, or code tokens.
+* `NUMBER_CONTEXT_SWAP` / `CODE_CONTEXT_SWAP`: Restore swapped number/date/code bindings (e.g., `평일 30명/주말 50명`, `6월 10일/6월 20일`, `기본값 false/true`).
+* `BOUND_OR_POLARITY_FLIP`: Restore inverted/changed/dropped bounds (`최대↔최소`, `최대 30명→30명`, `이상↔초과`, `이하↔미만`, including suffixed forms like `이하이며`) or flipped polarity (`수 없다↔수 있다`, `가능↔가능하지 않다`, `시작한↔시작하지 않은`, `있는 경우에만↔없는 경우에도`).
+* `OBLIGATION_OR_LOGIC_DRIFT`: Restore weakened obligations (`알려야 한다→알릴 수 있다`), AND↔OR swaps (`이상이고→이상이거나`), baseline date changes (`탈퇴일부터→가입일부터`), recurrence changes (`매월→매년`), or widened exclusive access (`관리자만`).
 * `MODALITY_DRIFT`: Restore dropped or target-shifted condition/hedging nuance (checked globally, per hunk, and per sentence).
 * `TAG_SPAM`: Reduce `[확인 필요]` markers to `<= 5`.
 * `REPLACEMENT_TIC_SPIKE`: Vary wording so a replacement word does not create a new AI tic.
