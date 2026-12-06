@@ -290,3 +290,21 @@ test('19. [v1.2.2 Duplicate Numbers & Markdown Table Facts] Catches 30명 중 30
   assert.equal(tbl.passed, false);
   assert.ok(tbl.errors.some((e) => e.code === 'MISSING_FACT_OR_CODE'));
 });
+
+test('20. [v1.2.3 Inclusive/Exclusive Bounds, Bound Deletion, Antonym Flips] Catches 이상→초과, 최대 30명→30명, 가능하다→불가능하다', () => {
+  const strict1 = verifyEdit('30명 이상', '30명 초과');
+  assert.equal(strict1.passed, false);
+  assert.ok(strict1.errors.some((e) => e.code === 'BOUND_OR_POLARITY_FLIP'));
+
+  const strict2 = verifyEdit('30명 이하', '30명 미만');
+  assert.equal(strict2.passed, false);
+  assert.ok(strict2.errors.some((e) => e.code === 'BOUND_OR_POLARITY_FLIP'));
+
+  const dropBound = verifyEdit('최대 30명', '30명');
+  assert.equal(dropBound.passed, false);
+  assert.ok(dropBound.errors.some((e) => e.code === 'BOUND_OR_POLARITY_FLIP'));
+
+  const antonym = verifyEdit('참여가 가능하다', '참여가 불가능하다');
+  assert.equal(antonym.passed, false);
+  assert.ok(antonym.errors.some((e) => e.code === 'BOUND_OR_POLARITY_FLIP'));
+});

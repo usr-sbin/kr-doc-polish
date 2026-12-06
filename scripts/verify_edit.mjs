@@ -62,18 +62,29 @@ const NUMERIC_FACT_REGEX =
 
 const KOREAN_PARTICLES_REGEX = /(?:에서는|으로는|까지는|부터는|은|는|이|가|을|를|의|에|로|으로|와|과|도|만|까지|부터)$/;
 
-const OPPOSITE_BOUNDS = {
+const BOUND_CONFLICTS = {
   최대: ['최소', '하한'],
   최소: ['최대', '상한'],
   상한: ['하한', '최소'],
   하한: ['상한', '최대'],
-  이상: ['이하', '미만'],
-  초과: ['이하', '미만'],
-  이하: ['이상', '초과'],
-  미만: ['이상', '초과'],
+  이상: ['이하', '미만', '초과'],
+  초과: ['이하', '미만', '이상'],
+  이하: ['이상', '초과', '미만'],
+  미만: ['이상', '초과', '이하'],
   이전: ['이후'],
   이후: ['이전'],
 };
+
+const POLICY_ANTONYM_PAIRS = [
+  { label: '가능↔불가능', pos: /(?<!불)가능/g, neg: /불가능|불가(?=[하합합니됨함.,\s]|$)/g },
+  { label: '허용↔금지', pos: /허용/g, neg: /금지|불허/g },
+  { label: '포함↔제외', pos: /포함/g, neg: /제외/g },
+  { label: '필수↔선택', pos: /필수/g, neg: /선택(?:\s*(?:사항|항목|옵션)|이다|입니다|적)/g },
+  { label: '유료↔무료', pos: /유료/g, neg: /무료/g },
+  { label: '공개↔비공개', pos: /(?<!비)공개/g, neg: /비공개/g },
+  { label: '지원↔미지원', pos: /(?<!미)지원/g, neg: /미지원/g },
+  { label: '적용↔미적용', pos: /(?<!미)적용/g, neg: /미적용/g },
+];
 
 const PREFIX_BOUND_WORDS = new Set(['최대', '최소', '상한', '하한']);
 const SUFFIX_BOUND_WORDS = new Set(['이상', '이하', '초과', '미만', '이전', '이후']);
@@ -179,15 +190,20 @@ function extractNumericBounds(text) {
       if (!isMeaningfulNumberToken(num)) continue;
 
       const before = body.slice(0, match.index).trim();
-      if (before && !/[,.;:!?()[\]{}]$/.test(before)) {
-        const prevWord = normalizeAnchorWord(before.split(/\s+/).pop() || '');
+      if (before && !/[,.;:!?)\]}]$/.test(before)) {
+        const prevWord = normalizeAnchorWord(before.split(/[\s(\[]+/).pop() || '');
         if (PREFIX_BOUND_WORDS.has(prevWord)) addBound(num, prevWord);
       }
 
       const after = body.slice(match.index + num.length).trim();
       if (after) {
-        const nextWord = normalizeAnchorWord(after.split(/\s+/)[0] || '');
-        if (SUFFIX_BOUND_WORDS.has(nextWord)) addBound(num, nextWord);
+        const afterTokens = after.split(/[\s)\]]+/);
+        const nextWord = normalizeAnchorWord(afterTokens[0] || '');
+        if (SUFFIX_BOUND_WORDS.has(nextWord)) {
+          addBound(num, nextWord);
+        } else if (/^(?:을|를)?\s*넘(?:을|는|으면|어|기)/.test(after)) {
+          addBound(num, '초과');
+        }
       }
     }
   }
@@ -345,27 +361,53 @@ export function verifyEdit(originalText, editedText, options = {}) {
     });
   }
 
-  // 2d. Directional bound inversion check ("최대 30명" -> "최소 30명", "30% 이상" -> "30% 이하")
+  // 2d. Directional bound inversion, inclusive/exclusive change (이상↔초과, 이하↔미만), and bound deletion (최대 30명 -> 30명)
   const origBounds = extractNumericBounds(originalText);
   const editBounds = extractNumericBounds(editedText);
-  const flippedBounds = [];
+  const boundIssues = [];
   for (const [num, origBoundSet] of origBounds.entries()) {
-    const editBoundSet = editBounds.get(num);
-    if (!editBoundSet) continue;
+    if (!editNumSet.has(num)) continue; // already reported by MISSING_FACT_OR_CODE
+    const editBoundSet = editBounds.get(num) || new Set();
     for (const origBound of origBoundSet) {
       if (editBoundSet.has(origBound)) continue;
-      const opposites = OPPOSITE_BOUNDS[origBound] || [];
-      const hitOpp = opposites.find((opp) => editBoundSet.has(opp));
-      if (hitOpp) {
-        flippedBounds.push({ token: num, before: origBound, after: hitOpp });
+      const conflicts = BOUND_CONFLICTS[origBound] || [];
+      const hitConflict = conflicts.find((c) => editBoundSet.has(c) && !origBoundSet.has(c));
+      if (hitConflict) {
+        boundIssues.push({ token: num, before: origBound, after: hitConflict, kind: 'changed' });
+      } else {
+        boundIssues.push({ token: num, before: origBound, after: '(삭제)', kind: 'dropped' });
       }
     }
   }
-  if (flippedBounds.length > 0) {
+  if (boundIssues.length > 0) {
     errors.push({
       code: 'BOUND_OR_POLARITY_FLIP',
-      message: `숫자의 상한·하한 또는 비교 방향이 반전되었습니다: ${flippedBounds.map((f) => `${f.token}(${f.before}→${f.after})`).join(', ')}`,
-      flippedBounds,
+      message: `숫자의 상한·하한 또는 경계 조건이 변경·삭제되었습니다: ${boundIssues.map((f) => `${f.token}(${f.before}→${f.after})`).join(', ')}`,
+      boundIssues,
+    });
+  }
+
+  // 2e. Per-hunk policy/fact antonym polarity flip ("가능하다" <-> "불가능하다", "허용" <-> "금지", etc.)
+  const antonymFlips = [];
+  for (const h of diffHunks) {
+    const removedText = h.removed.join('\n').trim();
+    const addedText = h.added.join('\n').trim();
+    if (!removedText || !addedText) continue;
+    for (const pair of POLICY_ANTONYM_PAIRS) {
+      const remPos = (removedText.match(pair.pos) || []).length;
+      const addPos = (addedText.match(pair.pos) || []).length;
+      const remNeg = (removedText.match(pair.neg) || []).length;
+      const addNeg = (addedText.match(pair.neg) || []).length;
+      if ((remPos > addPos && addNeg > remNeg) || (remNeg > addNeg && addPos > remPos)) {
+        antonymFlips.push({ line: h.origStart, pair: pair.label });
+      }
+    }
+  }
+  if (antonymFlips.length > 0) {
+    errors.push({
+      code: 'BOUND_OR_POLARITY_FLIP',
+      message: `수정 구간에서 긍정·부정 핵심 의미가 반전되었습니다: ${antonymFlips.map((f) => `L${f.line} ${f.pair}`).join(', ')}`,
+      antonymFlips,
     });
   }
 
