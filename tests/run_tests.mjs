@@ -220,3 +220,43 @@ test('15. [Comparison Output] Formats hunk-by-hunk original vs edited markdown a
   const unchangedMd = formatComparisonMarkdown(orig, orig, verifyEdit(orig, orig));
   assert.ok(unchangedMd.includes('변경된 내용이 없습니다.'));
 });
+
+test('16. [v1.2.1 Numeric Boundary & Context Swap] Catches 30명->300명 substring mutation and 평일/주말 number swap without false positives', () => {
+  // 30명 -> 300명 must fail (previously bypassed by substring includes("30"))
+  const sub = verifyEdit('최대 30명', '최대 300명');
+  assert.equal(sub.passed, false);
+  assert.ok(sub.errors.some((e) => e.code === 'MISSING_FACT_OR_CODE'));
+
+  // 평일 30명, 주말 50명 -> 평일 50명, 주말 30명 must fail with NUMBER_CONTEXT_SWAP
+  const swap = verifyEdit('평일 30명, 주말 50명', '평일 50명, 주말 30명');
+  assert.equal(swap.passed, false);
+  assert.ok(swap.errors.some((e) => e.code === 'NUMBER_CONTEXT_SWAP'));
+
+  // Natural particle normalization must pass without false positive
+  const safe = verifyEdit('평일은 30명, 주말은 50명입니다.', '평일 30명, 주말 50명입니다.');
+  assert.equal(safe.passed, true, `Expected natural rewording to pass, got: ${JSON.stringify(safe.errors)}`);
+});
+
+test('17. [v1.2.1 Single-Modality & Per-Hunk Modality Guard] Catches single-occurrence and localized hunk modality drops', () => {
+  // Single modality drop: 지연될 수 있다. -> 지연된다.
+  const single = verifyEdit('지연될 수 있다.', '지연된다.');
+  assert.equal(single.passed, false);
+  assert.ok(single.errors.some((e) => e.code === 'MODALITY_DRIFT'));
+
+  // Long doc where global retention is 80% (4/5), yet 1 rewritten line lost its modality
+  const origLong = [
+    '장애 시 지연될 수 있다.',
+    '2차 배포에서 검토 예정이다.',
+    '단, 관리자 API는 제외한다.',
+    '트래픽 급증 경우 대기열이 쌓일 수 있다.',
+  ].join('\n');
+  const editLong = [
+    '장애 시 지연된다.',
+    '2차 배포에서 검토 예정이다.',
+    '단, 관리자 API는 제외한다.',
+    '트래픽 급증 경우 대기열이 쌓일 수 있다.',
+  ].join('\n');
+  const hunkDrop = verifyEdit(origLong, editLong);
+  assert.equal(hunkDrop.passed, false);
+  assert.ok(hunkDrop.errors.some((e) => e.code === 'MODALITY_DRIFT'));
+});

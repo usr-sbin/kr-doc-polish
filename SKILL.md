@@ -53,8 +53,9 @@ node ./scripts/verify_edit.mjs <original-file.md> <edited-file.md> [--mode light
 (Use `--format diff` for a compact unified `-`/`+` diff, or `--format json` for raw metrics.)
 
 Fix any reported failure before presenting the result:
-* `MISSING_FACT_OR_CODE`: Restore dropped numbers, versions, or code tokens.
-* `MODALITY_DRIFT`: Restore dropped condition/hedging nuance.
+* `MISSING_FACT_OR_CODE`: Restore dropped or altered numbers, versions, or code tokens.
+* `NUMBER_CONTEXT_SWAP`: Restore swapped number-to-subject bindings (e.g., `평일 30명, 주말 50명`).
+* `MODALITY_DRIFT`: Restore dropped condition/hedging nuance (checked globally and per rewritten hunk).
 * `TAG_SPAM`: Reduce `[확인 필요]` markers to `<= 5`.
 * `REPLACEMENT_TIC_SPIKE`: Vary wording so a replacement word does not create a new AI tic.
 

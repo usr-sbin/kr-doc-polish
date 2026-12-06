@@ -57,30 +57,86 @@ function extractInlineCodes(text) {
   return [...new Set((withoutFences.match(/`[^`\n]+`/g) || []).map((s) => s.trim()))];
 }
 
+const NUMERIC_FACT_REGEX =
+  /(?<![\dA-Za-z.,])v?\d+(?:[.,-]\d+)*(?:%|ms|s|초|분|시간|일|주|개월|년|원|만원|억원|명|건|개|회|배|KB|MB|GB|TB|차|단계)?(?![\dA-Za-z%])/g;
+
+const KOREAN_PARTICLES_REGEX = /(?:에서는|으로는|까지는|부터는|은|는|이|가|을|를|의|에|로|으로|와|과|도|만|까지|부터)$/;
+
+function cleanLineForNumericScan(rawLine) {
+  return rawLine
+    .replace(/^\s*\d+[.)]\s+/, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/`[^`]+`/g, ' ');
+}
+
+function isMeaningfulNumberToken(token) {
+  return token.length >= 2 || /[^\d]/.test(token);
+}
+
 function extractNumericFactTokens(text) {
   const parsed = parseMarkdownLines(text);
   const tokens = new Set();
 
   for (const line of parsed) {
     if (line.kind === 'excluded') continue;
-    // Remove leading ordered-list marker (e.g., "1. " or "2) ") and markdown URLs
-    const body = line.raw
-      .replace(/^\s*\d+[.)]\s+/, '')
-      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-      .replace(/`[^`]+`/g, ' ');
-
-    const matches = body.match(
-      /\bv?\d+(?:[.,-]\d+)*(?:%|ms|s|초|분|시간|일|주|개월|년|원|만원|억원|명|건|개|회|배|KB|MB|GB|TB|차|단계)?\b/g
-    );
+    const body = cleanLineForNumericScan(line.raw);
+    const matches = body.match(NUMERIC_FACT_REGEX);
     if (!matches) continue;
     for (const m of matches) {
-      // Keep meaningful fact numbers: multi-digit, version, date, decimal, or has unit
-      if (m.length >= 2 || /[^\d]/.test(m)) {
+      if (isMeaningfulNumberToken(m)) {
         tokens.add(m);
       }
     }
   }
   return [...tokens];
+}
+
+function normalizeAnchorWord(word) {
+  const cleaned = word.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+  if (!cleaned) return '';
+  if (/^\d+$/.test(cleaned)) return '';
+  const stripped =
+    cleaned.length >= 3
+      ? cleaned.replace(KOREAN_PARTICLES_REGEX, '')
+      : cleaned.replace(/(?:은|는|이|가|을|를|의|에|로)$/, '');
+  return (stripped || cleaned).toLowerCase();
+}
+
+function extractAnchoredNumbers(text) {
+  const parsed = parseMarkdownLines(text);
+  const anchorMap = new Map(); // normalizedAnchor -> Set(numToken)
+
+  for (const line of parsed) {
+    if (line.kind === 'excluded') continue;
+    const body = cleanLineForNumericScan(line.raw);
+    for (const match of body.matchAll(NUMERIC_FACT_REGEX)) {
+      const num = match[0];
+      if (!isMeaningfulNumberToken(num)) continue;
+      const before = body.slice(0, match.index).trim();
+      if (!before) continue;
+      // Ignore anchor across clause separators like comma/colon/period
+      if (/[,.;:!?()[\]{}]$/.test(before)) continue;
+      const parts = before.split(/\s+/);
+      const anchor = normalizeAnchorWord(parts[parts.length - 1]);
+      if (!anchor) continue;
+      if (!anchorMap.has(anchor)) anchorMap.set(anchor, new Set());
+      anchorMap.get(anchor).add(num);
+    }
+  }
+  return anchorMap;
+}
+
+function countModalityInText(text) {
+  let total = 0;
+  const byPattern = {};
+  for (const re of MODALITY_PATTERNS) {
+    const count = (text.match(re) || []).length;
+    if (count > 0) {
+      byPattern[re.source] = count;
+      total += count;
+    }
+  }
+  return { total, byPattern };
 }
 
 function extractModalityCounts(text) {
@@ -89,17 +145,7 @@ function extractModalityCounts(text) {
     .filter((l) => l.kind === 'prose' || l.kind === 'bullet')
     .map((l) => l.cleaned)
     .join('\n');
-
-  let total = 0;
-  const byPattern = {};
-  for (const re of MODALITY_PATTERNS) {
-    const count = (activeText.match(re) || []).length;
-    if (count > 0) {
-      byPattern[re.source] = count;
-      total += count;
-    }
-  }
-  return { total, byPattern };
+  return countModalityInText(activeText);
 }
 
 function countWordOccurrences(text, word) {
@@ -138,28 +184,83 @@ export function verifyEdit(originalText, editedText, options = {}) {
     });
   }
 
-  // 2. Numeric / version / unit fact preservation
+  // 2. Numeric / version / unit fact preservation (exact token set, NOT substring match!)
   const origNums = extractNumericFactTokens(originalText);
-  const missingNums = origNums.filter((num) => !editedText.includes(num));
+  const editNumSet = new Set(extractNumericFactTokens(editedText));
+  const missingNums = origNums.filter((num) => !editNumSet.has(num));
   if (missingNums.length > 0) {
     errors.push({
       code: 'MISSING_FACT_OR_CODE',
-      message: `원문의 숫자·버전·단위 팩트가 수정본에서 사라졌습니다: ${missingNums.join(', ')}`,
+      message: `원문의 숫자·버전·단위 팩트가 수정본에서 사라지거나 변형되었습니다: ${missingNums.join(', ')}`,
       missing: missingNums,
     });
   }
 
-  // 3. Modality / uncertainty / condition preservation
+  // 2b. Number-context swap detection (e.g., "평일 30명, 주말 50명" -> "평일 50명, 주말 30명")
+  const origNumSet = new Set(origNums);
+  const origAnchors = extractAnchoredNumbers(originalText);
+  const editAnchors = extractAnchoredNumbers(editedText);
+  const swappedBindings = [];
+  for (const [anchor, origSet] of origAnchors.entries()) {
+    const editSet = editAnchors.get(anchor);
+    if (!editSet) continue;
+    const hasOverlap = [...origSet].some((n) => editSet.has(n));
+    const movedFromElsewhere = [...editSet].some((n) => origNumSet.has(n));
+    if (!hasOverlap && movedFromElsewhere) {
+      swappedBindings.push({
+        anchor,
+        before: [...origSet],
+        after: [...editSet],
+      });
+    }
+  }
+  if (swappedBindings.length > 0) {
+    errors.push({
+      code: 'NUMBER_CONTEXT_SWAP',
+      message: `숫자가 다른 대상/문맥과 뒤바뀌었습니다: ${swappedBindings.map((s) => `${s.anchor}(${s.before.join('/')}→${s.after.join('/')})`).join(', ')}`,
+      swapped: swappedBindings,
+    });
+  }
+
+  // 3. Modality / uncertainty / condition preservation (global >= 1 AND per-rewritten-hunk!)
   const origModality = extractModalityCounts(originalText);
   const editModality = extractModalityCounts(editedText);
-  if (origModality.total >= 2) {
+  let modalityFailed = false;
+  if (origModality.total >= 1) {
     const retention = editModality.total / origModality.total;
     if (retention < 0.75) {
+      modalityFailed = true;
       errors.push({
         code: 'MODALITY_DRIFT',
-        message: `조건·불확실성·면책 표현이 과도하게 삭제되었습니다 (원문 ${origModality.total}회 → 수정본 ${editModality.total}회). 단정적 왜곡 여부를 확인하세요.`,
+        message: `조건·불확실성·면책 표현이 삭제되었습니다 (원문 ${origModality.total}회 → 수정본 ${editModality.total}회). 단정적 왜곡 여부를 확인하세요.`,
         originalCounts: origModality.byPattern,
         editedCounts: editModality.byPattern,
+      });
+    }
+  }
+
+  if (!modalityFailed) {
+    const hunks = computeDiffHunks(originalText, editedText);
+    const driftedHunks = [];
+    for (const h of hunks) {
+      const removedText = h.removed.join('\n').trim();
+      const addedText = h.added.join('\n').trim();
+      if (!removedText || !addedText) continue; // skip pure deletions (e.g., shell intro/outro)
+      const remMod = countModalityInText(removedText);
+      const addMod = countModalityInText(addedText);
+      if (remMod.total >= 1 && addMod.total === 0) {
+        driftedHunks.push({
+          line: h.origStart,
+          removedCount: remMod.total,
+          patterns: Object.keys(remMod.byPattern),
+        });
+      }
+    }
+    if (driftedHunks.length > 0) {
+      errors.push({
+        code: 'MODALITY_DRIFT',
+        message: `수정된 구간(${driftedHunks.map((d) => `L${d.line}`).join(', ')})에서 조건·불확실성 표현이 모두 사라져 단정문으로 바뀌었습니다.`,
+        driftedHunks,
       });
     }
   }
