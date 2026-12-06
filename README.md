@@ -12,13 +12,13 @@ AI가 작성한 한국어 문서(기획서, 기술 블로그, 보고서, README 
 
 ```bash
 # Antigravity / Codex / Agent Skills 표준 경로
-git clone https://github.com/sungbin3120/kr-doc-polish.git .agents/skills/kr-doc-polish
+git clone https://github.com/usr-sbin/kr-doc-polish.git .agents/skills/kr-doc-polish
 
 # Claude Code 경로
-git clone https://github.com/sungbin3120/kr-doc-polish.git .claude/skills/kr-doc-polish
+git clone https://github.com/usr-sbin/kr-doc-polish.git .claude/skills/kr-doc-polish
 
 # Cursor 경로
-git clone https://github.com/sungbin3120/kr-doc-polish.git .cursor/skills/kr-doc-polish
+git clone https://github.com/usr-sbin/kr-doc-polish.git .cursor/skills/kr-doc-polish
 ```
 
 설치 후에는 사용 중인 AI 툴의 호출 기호로 바로 불러오거나, 자연어로 문서 퇴고를 요청하면 자동으로 적용됩니다.
