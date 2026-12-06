@@ -197,7 +197,7 @@ test('14. [Edge Cases] Handles empty input, UTF-8 BOM frontmatter, and catches d
   const droppedCode = '# 예시\n\n코드가 삭제되었습니다.\n';
   const verify = verifyEdit(withCode, droppedCode);
   assert.equal(verify.passed, false);
-  assert.ok(verify.errors.some((e) => e.code === 'MISSING_FACT_OR_CODE'));
+  assert.ok(verify.errors.some((e) => e.code === 'CODE_BLOCK_MODIFIED' || e.code === 'MISSING_FACT_OR_CODE'));
 });
 
 test('15. [Comparison Output] Formats hunk-by-hunk original vs edited markdown and unified diff cleanly', () => {
