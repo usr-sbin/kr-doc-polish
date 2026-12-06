@@ -1,6 +1,6 @@
 {
   "name": "kr-doc-polish",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Zero-dependency Korean document polishing Agent Skill with AI-slop diagnostics and post-edit invariant verification.",
   "type": "module",
   "license": "MIT",
@@ -8,7 +8,7 @@
     "node": ">=20.0.0"
   },
   "scripts": {
-    "test": "node --test tests/run_tests.mjs tests/benchmark_36.test.mjs tests/benchmark_42.test.mjs"
+    "test": "node --test tests/run_tests.mjs tests/benchmark_36.test.mjs tests/benchmark_42.test.mjs tests/adversarial_v16.test.mjs"
   },
   "keywords": [
     "agent-skill",
