@@ -6,9 +6,19 @@ AI가 작성한 한국어 문서(기획서, 기술 블로그, 보고서, README 
 
 ## 설치 및 실행
 
-### 에이전트 스킬로 추가
+### 에이전트 스킬로 설치
 
-프로젝트 루트에서 사용 중인 에이전트의 스킬 폴더로 바로 클론하면 됩니다.
+가장 간단한 방법은 `skills` CLI로 설치하는 것입니다. 사용 중인 AI 툴(Antigravity, Claude Code, Codex, Cursor 등) 경로에 맞춰 자동으로 설치되며 중첩 `.git` 폴더가 남지 않습니다.
+
+```bash
+# 권장: 한 줄 설치
+npx skills add usr-sbin/kr-doc-polish
+
+# 모든 프로젝트에서 전역으로 쓰려면
+npx skills add usr-sbin/kr-doc-polish -g
+```
+
+수동으로 클론해서 넣고 싶다면 사용 중인 에이전트 폴더에 바로 받을 수 있습니다.
 
 ```bash
 # Antigravity / Codex / Agent Skills 표준 경로
