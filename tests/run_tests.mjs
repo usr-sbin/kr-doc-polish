@@ -327,3 +327,97 @@ test('21. [v1.2.4 Canonical Bounds & Analytic Negation] Allows equivalent paraph
   assert.equal(analyticNeg.passed, false);
   assert.ok(analyticNeg.errors.some((e) => e.code === 'BOUND_OR_POLARITY_FLIP'));
 });
+
+test('22. [v1.5 P0 Duplicate Heading Attribution] Tracks exact changed line among identical headings (tests #40 & #48)', () => {
+  // Case #48: first duplicate heading changed, second unchanged
+  const orig48 = '## 문의\n메일 안내\n\n## 문의\n전화 안내';
+  const edit48 = '## 연락\n메일 안내\n\n## 문의\n전화 안내';
+  const res48 = verifyEdit(orig48, edit48, { mode: 'light' });
+  assert.equal(res48.verdict, 'WARNING');
+  assert.deepEqual(res48.notices[0].lines, [1], 'Must record exact changed heading line L1, not unchanged L4');
+  const md48 = formatComparisonMarkdown(orig48, edit48, res48);
+  assert.ok(md48.includes('### 변경 1 (L1) [참고 경고]'), `Expected [참고 경고] on L1 hunk:\n${md48}`);
+  assert.ok(md48.includes('제목(`문의`)'));
+
+  // Case #40: 3 duplicate headings where 1st & 2nd changed and 3rd stayed unchanged
+  const orig40 = '## 보관\n본문\n\n## 문의\n본문\n\n## 문의\n본문\n\n## 문의\n본문';
+  const edit40 = '## 보관\n본문\n\n## 연락\n본문\n\n## 상담\n본문\n\n## 문의\n본문';
+  const res40 = verifyEdit(orig40, edit40, { mode: 'light' });
+  assert.equal(res40.verdict, 'WARNING');
+  assert.deepEqual(res40.notices[0].lines, [4, 7], 'Must record exact changed heading lines [4, 7], not unchanged L10');
+  const md40 = formatComparisonMarkdown(orig40, edit40, res40);
+  assert.ok(md40.includes('### 변경 1 (L4) [참고 경고]'), `Expected [참고 경고] on L4 hunk:\n${md40}`);
+  assert.ok(md40.includes('### 변경 2 (L7) [참고 경고]'), `Expected [참고 경고] on L7 hunk:\n${md40}`);
+});
+
+test('23. [v1.5 P0 Multi-Hunk Code Block Range] Attaches CODE_BLOCK_MODIFIED to interior code hunk and pure insertions without flagging prose hunk (test #53)', () => {
+  const orig = '설정 안내\n\n```json\n{"cache":false}\n```';
+  const edit = '설정 설명\n\n```json\n{"cache":true}\n```';
+  const res = verifyEdit(orig, edit, { mode: 'light' });
+  assert.equal(res.verdict, 'ERROR');
+  const codeErr = res.errors.find((e) => e.code === 'CODE_BLOCK_MODIFIED');
+  assert.ok(codeErr, 'Expected CODE_BLOCK_MODIFIED error');
+  assert.deepEqual(codeErr.lines, [3, 4, 5], 'Must span full fenced block lines [3, 4, 5]');
+
+  const md = formatComparisonMarkdown(orig, edit, res);
+  const sections = md.split('### 변경 ');
+  assert.ok(sections[1].startsWith('1 (L1)\n'), `Prose hunk must NOT be flagged:\n${sections[1]}`);
+  assert.ok(!sections[1].includes('[검토 필요]'));
+  assert.ok(sections[2].startsWith('2 (L4) [검토 필요]'), `Code interior hunk must be flagged:\n${sections[2]}`);
+  assert.ok(sections[2].includes('CODE_BLOCK_MODIFIED'));
+  assert.ok(sections[2].includes('{"cache":false}'), 'Must NOT corrupt JSON code lines with markdown bold');
+
+  // Pure insertion inside fenced code block alongside a prose hunk
+  const editInsert = '설정 설명\n\n```json\n{"cache":false}\n{"debug":true}\n```';
+  const resIns = verifyEdit(orig, editInsert, { mode: 'light' });
+  assert.equal(resIns.verdict, 'ERROR');
+  const mdIns = formatComparisonMarkdown(orig, editInsert, resIns);
+  assert.ok(mdIns.includes('추가 L5) [검토 필요]'), `Pure insertion inside code block must attach [검토 필요]:\n${mdIns}`);
+});
+
+test('24. [v1.5 P1 Per-Hunk Scoped Reasons & P2 Inline Highlighting] Separates distinct hunk errors and highlights changed tokens (test #45)', () => {
+  const orig = '기간은 30일이다.\n유지 문장이다.\n결과는 50건이다.';
+  const edit = '기간은 40일이다.\n유지 문장이다.\n결과는 60건이다.';
+  const res = verifyEdit(orig, edit, { mode: 'light' });
+  assert.equal(res.verdict, 'ERROR');
+
+  const md = formatComparisonMarkdown(orig, edit, res);
+  const sections = md.split('### 변경 ');
+  assert.equal(sections.length, 3, `Expected 2 diff hunks:\n${md}`);
+
+  // Hunk 1 must mention 30일 -> 40일 ONLY (not 50건) and highlight 30일 / 40일
+  assert.ok(sections[1].includes('`30일` → `40일`'), `Hunk 1 must scope reason to 30일->40일:\n${sections[1]}`);
+  assert.ok(!sections[1].includes('50건'), `Hunk 1 must NOT repeat Hunk 2 token 50건:\n${sections[1]}`);
+  assert.ok(sections[1].includes('**30일**') && sections[1].includes('**40일**'), `Hunk 1 must highlight changed numbers:\n${sections[1]}`);
+
+  // Hunk 2 must mention 50건 -> 60건 ONLY (not 30일) and highlight 50건 / 60건
+  assert.ok(sections[2].includes('`50건` → `60건`'), `Hunk 2 must scope reason to 50건->60건:\n${sections[2]}`);
+  assert.ok(!sections[2].includes('30일'), `Hunk 2 must NOT repeat Hunk 1 token 30일:\n${sections[2]}`);
+  assert.ok(sections[2].includes('**50건**') && sections[2].includes('**60건**'), `Hunk 2 must highlight changed numbers:\n${sections[2]}`);
+});
+
+test('25. [v1.5 P1 Context-Review WARNINGs] Emits non-blocking WARNING for added bounds, unverified added facts, and newly added hedging', () => {
+  // Added numeric bound on unbounded number
+  const rBound = verifyEdit('정원은 30명이다.', '정원은 최대 30명이다.');
+  assert.equal(rBound.passed, true, 'Context-review WARNING must stay non-blocking (passed=true)');
+  assert.equal(rBound.verdict, 'WARNING');
+  assert.ok(rBound.notices.some((n) => n.code === 'BOUND_CONDITION_ADDED'));
+  const mdBound = formatComparisonMarkdown('정원은 30명이다.', '정원은 최대 30명이다.', rBound);
+  assert.ok(mdBound.includes('[참고 경고]') && mdBound.includes('**최대**'));
+
+  // Newly invented numeric fact
+  const rFact = verifyEdit('보관 기간을 준수한다.', '보관 기간 30일을 준수한다.');
+  assert.equal(rFact.passed, true);
+  assert.equal(rFact.verdict, 'WARNING');
+  assert.ok(rFact.notices.some((n) => n.code === 'UNVERIFIED_FACT_ADDED'));
+
+  // Newly added epistemic hedging on declarative sentence
+  const rHedge = verifyEdit('복구 중에는 접속이 지연된다.', '복구 중에는 접속이 지연될 수 있다.');
+  assert.equal(rHedge.passed, true);
+  assert.equal(rHedge.verdict, 'WARNING');
+  assert.ok(rHedge.notices.some((n) => n.code === 'MODALITY_ADDED'));
+
+  // Equivalent verb-bound paraphrase ("500건을 초과할 경우" -> "500건을 넘을 경우") must PASS with 0 warnings
+  const rEquiv = verifyEdit('동시 요청이 500건을 초과할 경우 지연된다.', '동시 요청이 500건을 넘을 경우 지연된다.');
+  assert.equal(rEquiv.verdict, 'PASS', `Expected PASS for equivalent > bound, got: ${JSON.stringify(rEquiv)}`);
+});

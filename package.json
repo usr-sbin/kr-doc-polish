@@ -1,6 +1,6 @@
 {
   "name": "kr-doc-polish",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Zero-dependency Korean document polishing Agent Skill with AI-slop diagnostics and post-edit invariant verification.",
   "type": "module",
   "license": "MIT",
