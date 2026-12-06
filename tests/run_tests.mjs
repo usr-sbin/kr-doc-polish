@@ -260,3 +260,33 @@ test('17. [v1.2.1 Single-Modality & Per-Hunk Modality Guard] Catches single-occu
   assert.equal(hunkDrop.passed, false);
   assert.ok(hunkDrop.errors.some((e) => e.code === 'MODALITY_DRIFT'));
 });
+
+test('18. [v1.2.2 Bound & Polarity Flips + Modality Target Shift] Catches 최대↔최소, 이상↔이하, 수 없다↔수 있다, and target shift', () => {
+  const bound1 = verifyEdit('최대 30명', '최소 30명');
+  assert.equal(bound1.passed, false);
+  assert.ok(bound1.errors.some((e) => e.code === 'BOUND_OR_POLARITY_FLIP'));
+
+  const bound2 = verifyEdit('30% 이상', '30% 이하');
+  assert.equal(bound2.passed, false);
+  assert.ok(bound2.errors.some((e) => e.code === 'BOUND_OR_POLARITY_FLIP'));
+
+  const polarity = verifyEdit('지연될 수 없다', '지연될 수 있다');
+  assert.equal(polarity.passed, false);
+  assert.ok(polarity.errors.some((e) => e.code === 'BOUND_OR_POLARITY_FLIP'));
+
+  const shift = verifyEdit('지연될 수 있다. 실패한다.', '지연된다. 실패할 수 있다.');
+  assert.equal(shift.passed, false);
+  assert.ok(shift.errors.some((e) => e.code === 'MODALITY_DRIFT'));
+});
+
+test('19. [v1.2.2 Duplicate Numbers & Markdown Table Facts] Catches 30명 중 30명->20명 and table numeric mutation', () => {
+  const dup = verifyEdit('30명 중 30명', '30명 중 20명');
+  assert.equal(dup.passed, false);
+  assert.ok(dup.errors.some((e) => e.code === 'MISSING_FACT_OR_CODE'));
+
+  const origTable = '| 항목 | 값 |\n|---|---|\n| 목표 | 30% |\n';
+  const editTable = '| 항목 | 값 |\n|---|---|\n| 목표 | 40% |\n';
+  const tbl = verifyEdit(origTable, editTable);
+  assert.equal(tbl.passed, false);
+  assert.ok(tbl.errors.some((e) => e.code === 'MISSING_FACT_OR_CODE'));
+});

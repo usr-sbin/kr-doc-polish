@@ -62,9 +62,36 @@ const NUMERIC_FACT_REGEX =
 
 const KOREAN_PARTICLES_REGEX = /(?:에서는|으로는|까지는|부터는|은|는|이|가|을|를|의|에|로|으로|와|과|도|만|까지|부터)$/;
 
+const OPPOSITE_BOUNDS = {
+  최대: ['최소', '하한'],
+  최소: ['최대', '상한'],
+  상한: ['하한', '최소'],
+  하한: ['상한', '최대'],
+  이상: ['이하', '미만'],
+  초과: ['이하', '미만'],
+  이하: ['이상', '초과'],
+  미만: ['이상', '초과'],
+  이전: ['이후'],
+  이후: ['이전'],
+};
+
+const PREFIX_BOUND_WORDS = new Set(['최대', '최소', '상한', '하한']);
+const SUFFIX_BOUND_WORDS = new Set(['이상', '이하', '초과', '미만', '이전', '이후']);
+const MODALITY_STOP_STEMS = new Set(['가능', '예정', '검토', '경우', '조건', '제외', '목표', '추정', '미정', '잠정', '일시', '있다', '없다', '된다', '한다']);
+
+function isFactCheckableLine(line) {
+  if (line.kind !== 'excluded') return true;
+  // Include Markdown table data rows (skip table separator lines like |---|---|)
+  if (line.reason === 'table') {
+    return !/^\|[\s:|-]+\|$/.test(line.raw.trim());
+  }
+  return false;
+}
+
 function cleanLineForNumericScan(rawLine) {
   return rawLine
     .replace(/^\s*\d+[.)]\s+/, '')
+    .replace(/\|/g, ' ')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/`[^`]+`/g, ' ');
 }
@@ -73,22 +100,32 @@ function isMeaningfulNumberToken(token) {
   return token.length >= 2 || /[^\d]/.test(token);
 }
 
-function extractNumericFactTokens(text) {
+function extractNumericFactList(text) {
   const parsed = parseMarkdownLines(text);
-  const tokens = new Set();
+  const tokens = [];
 
   for (const line of parsed) {
-    if (line.kind === 'excluded') continue;
+    if (!isFactCheckableLine(line)) continue;
     const body = cleanLineForNumericScan(line.raw);
     const matches = body.match(NUMERIC_FACT_REGEX);
     if (!matches) continue;
     for (const m of matches) {
       if (isMeaningfulNumberToken(m)) {
-        tokens.add(m);
+        tokens.push(m);
       }
     }
   }
-  return [...tokens];
+  return tokens;
+}
+
+function extractNumericFactTokens(text) {
+  return [...new Set(extractNumericFactList(text))];
+}
+
+function countTokens(list) {
+  const map = new Map();
+  for (const t of list) map.set(t, (map.get(t) || 0) + 1);
+  return map;
 }
 
 function normalizeAnchorWord(word) {
@@ -107,14 +144,13 @@ function extractAnchoredNumbers(text) {
   const anchorMap = new Map(); // normalizedAnchor -> Set(numToken)
 
   for (const line of parsed) {
-    if (line.kind === 'excluded') continue;
+    if (!isFactCheckableLine(line)) continue;
     const body = cleanLineForNumericScan(line.raw);
     for (const match of body.matchAll(NUMERIC_FACT_REGEX)) {
       const num = match[0];
       if (!isMeaningfulNumberToken(num)) continue;
       const before = body.slice(0, match.index).trim();
       if (!before) continue;
-      // Ignore anchor across clause separators like comma/colon/period
       if (/[,.;:!?()[\]{}]$/.test(before)) continue;
       const parts = before.split(/\s+/);
       const anchor = normalizeAnchorWord(parts[parts.length - 1]);
@@ -124,6 +160,69 @@ function extractAnchoredNumbers(text) {
     }
   }
   return anchorMap;
+}
+
+function extractNumericBounds(text) {
+  const parsed = parseMarkdownLines(text);
+  const boundMap = new Map(); // numToken -> Set(boundWord)
+
+  const addBound = (num, bound) => {
+    if (!boundMap.has(num)) boundMap.set(num, new Set());
+    boundMap.get(num).add(bound);
+  };
+
+  for (const line of parsed) {
+    if (!isFactCheckableLine(line)) continue;
+    const body = cleanLineForNumericScan(line.raw);
+    for (const match of body.matchAll(NUMERIC_FACT_REGEX)) {
+      const num = match[0];
+      if (!isMeaningfulNumberToken(num)) continue;
+
+      const before = body.slice(0, match.index).trim();
+      if (before && !/[,.;:!?()[\]{}]$/.test(before)) {
+        const prevWord = normalizeAnchorWord(before.split(/\s+/).pop() || '');
+        if (PREFIX_BOUND_WORDS.has(prevWord)) addBound(num, prevWord);
+      }
+
+      const after = body.slice(match.index + num.length).trim();
+      if (after) {
+        const nextWord = normalizeAnchorWord(after.split(/\s+/)[0] || '');
+        if (SUFFIX_BOUND_WORDS.has(nextWord)) addBound(num, nextWord);
+      }
+    }
+  }
+  return boundMap;
+}
+
+function splitSentencesForAlignment(text) {
+  return text
+    .replace(/\r\n/g, '\n')
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2);
+}
+
+function extractKoreanStems(sentence) {
+  const words = sentence.match(/[가-힣]{2,}/g) || [];
+  const stems = new Set();
+  for (const w of words) {
+    const prefix = w.slice(0, 2);
+    if (!MODALITY_STOP_STEMS.has(prefix)) stems.add(prefix);
+  }
+  return stems;
+}
+
+function getSentenceModalityProfile(sentence) {
+  const hasNeg = /수\s*없(?!었)/.test(sentence);
+  const hasPos = /수\s*있(?!었)/.test(sentence);
+  const total = countModalityInText(sentence).total;
+  return {
+    total,
+    hasNeg,
+    hasPos,
+    polarity: hasNeg ? 'neg' : hasPos ? 'pos' : total > 0 ? 'other' : 'none',
+    stems: extractKoreanStems(sentence),
+  };
 }
 
 function countModalityInText(text) {
@@ -184,7 +283,7 @@ export function verifyEdit(originalText, editedText, options = {}) {
     });
   }
 
-  // 2. Numeric / version / unit fact preservation (exact token set, NOT substring match!)
+  // 2. Numeric / version / unit fact preservation (includes Markdown tables!)
   const origNums = extractNumericFactTokens(originalText);
   const editNumSet = new Set(extractNumericFactTokens(editedText));
   const missingNums = origNums.filter((num) => !editNumSet.has(num));
@@ -196,7 +295,31 @@ export function verifyEdit(originalText, editedText, options = {}) {
     });
   }
 
-  // 2b. Number-context swap detection (e.g., "평일 30명, 주말 50명" -> "평일 50명, 주말 30명")
+  // 2b. Per-hunk duplicate number drop check (e.g., "30명 중 30명" -> "30명 중 20명")
+  const diffHunks = computeDiffHunks(originalText, editedText);
+  const dupNumberDrops = [];
+  for (const h of diffHunks) {
+    const removedText = h.removed.join('\n').trim();
+    const addedText = h.added.join('\n').trim();
+    if (!removedText || !addedText) continue;
+    const remCounts = countTokens(extractNumericFactList(removedText));
+    const addCounts = countTokens(extractNumericFactList(addedText));
+    for (const [num, remCount] of remCounts.entries()) {
+      const addCount = addCounts.get(num) || 0;
+      if (remCount >= 2 && addCount < remCount) {
+        dupNumberDrops.push({ line: h.origStart, token: num, before: remCount, after: addCount });
+      }
+    }
+  }
+  if (dupNumberDrops.length > 0) {
+    errors.push({
+      code: 'MISSING_FACT_OR_CODE',
+      message: `수정 구간에서 중복 숫자의 개수가 줄거나 변형되었습니다: ${dupNumberDrops.map((d) => `L${d.line} ${d.token}(${d.before}→${d.after}회)`).join(', ')}`,
+      duplicateDrops: dupNumberDrops,
+    });
+  }
+
+  // 2c. Number-context swap detection (e.g., "평일 30명, 주말 50명" -> "평일 50명, 주말 30명")
   const origNumSet = new Set(origNums);
   const origAnchors = extractAnchoredNumbers(originalText);
   const editAnchors = extractAnchoredNumbers(editedText);
@@ -222,7 +345,31 @@ export function verifyEdit(originalText, editedText, options = {}) {
     });
   }
 
-  // 3. Modality / uncertainty / condition preservation (global >= 1 AND per-rewritten-hunk!)
+  // 2d. Directional bound inversion check ("최대 30명" -> "최소 30명", "30% 이상" -> "30% 이하")
+  const origBounds = extractNumericBounds(originalText);
+  const editBounds = extractNumericBounds(editedText);
+  const flippedBounds = [];
+  for (const [num, origBoundSet] of origBounds.entries()) {
+    const editBoundSet = editBounds.get(num);
+    if (!editBoundSet) continue;
+    for (const origBound of origBoundSet) {
+      if (editBoundSet.has(origBound)) continue;
+      const opposites = OPPOSITE_BOUNDS[origBound] || [];
+      const hitOpp = opposites.find((opp) => editBoundSet.has(opp));
+      if (hitOpp) {
+        flippedBounds.push({ token: num, before: origBound, after: hitOpp });
+      }
+    }
+  }
+  if (flippedBounds.length > 0) {
+    errors.push({
+      code: 'BOUND_OR_POLARITY_FLIP',
+      message: `숫자의 상한·하한 또는 비교 방향이 반전되었습니다: ${flippedBounds.map((f) => `${f.token}(${f.before}→${f.after})`).join(', ')}`,
+      flippedBounds,
+    });
+  }
+
+  // 3. Modality / uncertainty / condition preservation (global, polarity flip, hunk, and per-sentence target!)
   const origModality = extractModalityCounts(originalText);
   const editModality = extractModalityCounts(editedText);
   let modalityFailed = false;
@@ -239,27 +386,99 @@ export function verifyEdit(originalText, editedText, options = {}) {
     }
   }
 
+  // 3b. Positive/Negative modality polarity flip ("지연될 수 없다" <-> "지연될 수 있다")
+  const origNegCount = origModality.byPattern['수\\s*없(?!었)'] || 0;
+  const editNegCount = editModality.byPattern['수\\s*없(?!었)'] || 0;
+  const origPosCount = origModality.byPattern['수\\s*있(?!었)'] || 0;
+  const editPosCount = editModality.byPattern['수\\s*있(?!었)'] || 0;
+  if (
+    !modalityFailed &&
+    ((origNegCount > editNegCount && editPosCount > origPosCount) ||
+      (origPosCount > editPosCount && editNegCount > origNegCount))
+  ) {
+    modalityFailed = true;
+    errors.push({
+      code: 'BOUND_OR_POLARITY_FLIP',
+      message: `가능/불가능 긍정·부정 극성이 반전되었습니다 (수 없다: ${origNegCount}→${editNegCount}, 수 있다: ${origPosCount}→${editPosCount}).`,
+    });
+  }
+
+  // 3c. Per-hunk and per-sentence modality alignment (catches "지연될 수 있다. 실패한다." -> "지연된다. 실패할 수 있다.")
   if (!modalityFailed) {
-    const hunks = computeDiffHunks(originalText, editedText);
     const driftedHunks = [];
-    for (const h of hunks) {
+    for (const h of diffHunks) {
       const removedText = h.removed.join('\n').trim();
       const addedText = h.added.join('\n').trim();
-      if (!removedText || !addedText) continue; // skip pure deletions (e.g., shell intro/outro)
+      if (!removedText || !addedText) continue;
+
       const remMod = countModalityInText(removedText);
       const addMod = countModalityInText(addedText);
       if (remMod.total >= 1 && addMod.total === 0) {
         driftedHunks.push({
           line: h.origStart,
-          removedCount: remMod.total,
-          patterns: Object.keys(remMod.byPattern),
+          reason: '수정 구간 내 조건·불확실성 표현 전부 소실',
         });
+        continue;
+      }
+
+      // Sentence-level alignment: detect target shift ("지연될 수 있다. 실패한다." -> "지연된다. 실패할 수 있다.")
+      // and sentence-level polarity flip ("지연될 수 없다" <-> "지연될 수 있다") without false positives on sentence splits.
+      const stripTags = (t) => t.replace(/`?\[(?:확인\s*필요|근거\s*필요)[^\]]*\]`?/g, '').trim();
+      const remSents = splitSentencesForAlignment(stripTags(removedText))
+        .map((text) => ({ text, ...getSentenceModalityProfile(text) }))
+        .filter((s) => s.stems.size > 0);
+      const addSents = splitSentencesForAlignment(stripTags(addedText))
+        .map((text) => ({ text, ...getSentenceModalityProfile(text) }))
+        .filter((s) => s.stems.size > 0);
+
+      if (remSents.length >= 2 && addSents.length >= 2) {
+        const lostTargets = [];
+        const gainedTargets = [];
+        for (const rs of remSents) {
+          let bestMatch = null;
+          let bestRatio = 0;
+          for (const as of addSents) {
+            let overlap = 0;
+            for (const st of rs.stems) {
+              if (as.stems.has(st)) overlap++;
+            }
+            const denom = Math.max(1, Math.min(rs.stems.size, as.stems.size));
+            const ratio = overlap / denom;
+            if (overlap >= 1 && ratio > bestRatio) {
+              bestRatio = ratio;
+              bestMatch = as;
+            }
+          }
+          if (!bestMatch || bestRatio < 0.4) continue;
+
+          if ((rs.hasNeg && bestMatch.hasPos) || (rs.hasPos && bestMatch.hasNeg)) {
+            driftedHunks.push({
+              line: h.origStart,
+              reason: `긍정·부정 반전 ("${rs.text}" → "${bestMatch.text}")`,
+            });
+          } else if ((rs.hasPos || rs.hasNeg) && bestMatch.total === 0) {
+            // Confirm no other added sentence sharing the same stems kept the modality
+            const keptElsewhere = addSents.some(
+              (as) => (as.hasPos || as.hasNeg) && [...rs.stems].some((st) => as.stems.has(st))
+            );
+            if (!keptElsewhere) lostTargets.push({ from: rs.text, to: bestMatch.text });
+          } else if (rs.total === 0 && (bestMatch.hasPos || bestMatch.hasNeg)) {
+            gainedTargets.push({ from: rs.text, to: bestMatch.text });
+          }
+        }
+        if (lostTargets.length > 0 && gainedTargets.length > 0) {
+          driftedHunks.push({
+            line: h.origStart,
+            reason: `불확실성 대상 변경 ("${lostTargets[0].from}" → "${lostTargets[0].to}", "${gainedTargets[0].from}" → "${gainedTargets[0].to}")`,
+          });
+        }
       }
     }
+
     if (driftedHunks.length > 0) {
       errors.push({
         code: 'MODALITY_DRIFT',
-        message: `수정된 구간(${driftedHunks.map((d) => `L${d.line}`).join(', ')})에서 조건·불확실성 표현이 모두 사라져 단정문으로 바뀌었습니다.`,
+        message: `수정된 구간에서 조건·불확실성 의미가 변질되었습니다: ${driftedHunks.map((d) => `L${d.line} ${d.reason}`).join('; ')}`,
         driftedHunks,
       });
     }
