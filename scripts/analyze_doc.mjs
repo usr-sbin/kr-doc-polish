@@ -6,9 +6,11 @@
  * while respecting code blocks, tables, blockquotes, tech specs, and short docs.
  */
 
-import fs from 'node:fs';
+import { checkSize, parseCli, readDocument, redactFindings, runCli } from './cli.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { recommendReview, styleFindings } from './style.mjs';
+import { sourceTemplate } from './semantic.mjs';
 
 const CLICHE_PATTERNS = [
   // Filler modifiers
@@ -100,6 +102,8 @@ function cleanInlineForProse(line) {
     .replace(/`[^`]+`/g, ' ') // inline code
     .replace(/"[^"]*"/g, ' ') // double-quoted text
     .replace(/“[^”]*”/g, ' ') // curly double-quoted text
+    .replace(/‘[^’]*’/g, ' ')
+    .replace(/(?:https?:\/\/|www\.)[^\s<>]+/g, ' ')
     .replace(/'[^']*'/g, ' ') // single-quoted text
     .replace(/\*\*([^*]+)\*\*/g, '$1') // bold markers
     .replace(/\*([^*]+)\*/g, '$1') // italic markers
@@ -111,6 +115,7 @@ function cleanInlineForProse(line) {
  * Parse markdown into structured lines while marking excluded blocks.
  */
 export function parseMarkdownLines(text) {
+  checkSize(text);
   const rawLines = text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').split('\n');
   const parsed = [];
 
@@ -226,6 +231,8 @@ function detectProfile(text, parsedLines) {
     .join(' ');
   const codeBlockLines = parsedLines.filter((l) => l.reason === 'code_block').length;
   const inlineCodeCount = (text.match(/`[^`]+`/g) || []).length;
+  if (/(?:^|\s)(?:논문\s*초록|연구\s*초록|Abstract|학술\s*초록)(?:\s|$|[:：])/i.test(headingsText)) return 'academic';
+  if (/(?:^|[\s\[])(?:칼럼|에세이|기고문)(?:\s|$|[:：\]])/.test(headingsText)) return 'column';
 
   let techScore = 0;
   let bizScore = 0;
@@ -312,7 +319,11 @@ function classifyRegister(sentenceText) {
 }
 
 export function analyzeDocument(text, options = {}) {
-  const parsed = parseMarkdownLines(text);
+  return analyzeParsedDocument(text, parseMarkdownLines(text), options);
+}
+
+export function analyzeParsedDocument(text, parsed, options = {}) {
+  checkSize(text);
   const profile = options.profile && options.profile !== 'auto'
     ? options.profile
     : detectProfile(text, parsed);
@@ -337,13 +348,14 @@ export function analyzeDocument(text, options = {}) {
   const clicheHits = [];
   for (const item of activeLines) {
     for (const pat of CLICHE_PATTERNS) {
-      const matches = [...item.cleaned.matchAll(pat.regex)];
-      for (const m of matches) {
+      const matches = item.cleaned.match(pat.regex);
+      if (!matches) continue;
+      for (const matched of matches) {
         clicheHits.push({
           lineNo: item.lineNo,
           category: pat.category,
           label: pat.label,
-          matched: m[0],
+          matched,
         });
       }
     }
@@ -606,7 +618,7 @@ export function analyzeDocument(text, options = {}) {
         code: 'LONG_SENTENCE_WALL',
         message: `산문 문장이 전반적으로 너무 깁니다(공백 제외 평균 ${rhythm.meanChars}자). 복문("~하여 ~하고 ~할 수 있다")을 2문장으로 쪼개 호흡을 만드세요.`,
         lines: narrativeSentences
-          .filter((s) => s.text.replace(/\s+/g, '').length >= 55)
+          .filter((_, i) => lengths[i] >= 55)
           .map((s) => s.lineNo),
       });
     }
@@ -628,8 +640,11 @@ export function analyzeDocument(text, options = {}) {
     });
   }
 
+  warnings.push(...styleFindings(activeLines, profile));
+  for (const item of warnings) item.severity ??= 'medium';
   return {
     status: warnings.length === 0 ? 'pass' : 'needs_polish',
+    recommendation: recommendReview(warnings, proseChars),
     profile,
     dominantRegister,
     statsEnabled,
@@ -649,16 +664,21 @@ export function analyzeDocument(text, options = {}) {
 
 // CLI entrypoint
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
-  const args = process.argv.slice(2);
-  const filePath = args.find((a, idx) => !a.startsWith('--') && args[idx - 1] !== '--profile');
-  if (!filePath || args.includes('--help') || args.includes('-h')) {
-    console.error('Usage: node scripts/analyze_doc.mjs <file.md> [--profile auto|tech-spec|business-doc|tech-blog|general]');
-    process.exit(filePath ? 0 : 1);
+if (isMain) runCli((args) => {
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log('Usage: node scripts/analyze_doc.mjs <file.md> [--profile auto|tech-spec|business-doc|tech-blog|academic|column|general] [--redact] [--semantic-template]');
+    return;
   }
-  const profileIdx = args.indexOf('--profile');
-  const profile = profileIdx !== -1 ? args[profileIdx + 1] : 'auto';
-  const text = fs.readFileSync(filePath, 'utf8');
+  const { positional, values: { profile, redact, 'semantic-template': template } } = parseCli(args, 1);
+  const text = readDocument(positional[0]);
+  if (template) {
+    console.log(JSON.stringify(sourceTemplate(text, parseMarkdownLines(text), redact)));
+    return;
+  }
   const result = analyzeDocument(text, { profile });
-  console.log(JSON.stringify(result, null, 2));
-}
+  const output = redact ? {
+    status: result.status, statsEnabled: result.statsEnabled, recommendation: result.recommendation,
+    warnings: redactFindings(result.warnings), infos: redactFindings(result.infos),
+  } : result;
+  console.log(JSON.stringify(output, null, 2));
+});

@@ -8,7 +8,9 @@
     "node": ">=20.0.0"
   },
   "scripts": {
-    "test": "node --test tests/run_tests.mjs tests/benchmark_36.test.mjs tests/benchmark_42.test.mjs tests/adversarial_v16.test.mjs tests/permutations_v17.test.mjs"
+    "evaluate": "node scripts/evaluate.mjs",
+    "benchmark": "node scripts/benchmark.mjs",
+    "test": "node --test tests/run_tests.mjs tests/benchmark_36.test.mjs tests/benchmark_42.test.mjs tests/adversarial_v16.test.mjs tests/permutations_v17.test.mjs tests/security.test.mjs tests/performance.test.mjs tests/meaning.test.mjs tests/style.test.mjs tests/semantic.test.mjs"
   },
   "keywords": [
     "agent-skill",

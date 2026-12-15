@@ -15,10 +15,13 @@
  *    있으면↔없으면, 판매자↔구매자, 다음 날↔당일, 정상↔지연/장애), and per-sentence modality tracking.
  */
 
-import fs from 'node:fs';
+import { checkSize, parseCli, readDocument, redactFindings, runCli, MAX_CELLS } from './cli.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { analyzeDocument, parseMarkdownLines } from './analyze_doc.mjs';
+import { analyzeParsedDocument, parseMarkdownLines } from './analyze_doc.mjs';
+import { reviewMeaning } from './meaning.mjs';
+import { assessQuality, EDIT_LIMITS } from './quality.mjs';
+import { assessSemantic, reviewTemplate } from './semantic.mjs';
 
 const MODALITY_PATTERNS = [
   /수\s*있(?!었)/g,
@@ -63,12 +66,28 @@ const REPLACEMENT_WATCHLIST = [
 // 1. Korean dates, 2. Clock times (+ optional timezone for UTC equivalence),
 // 3. Accounting negative parens like (320만원), 4. Korean compound money (1억 2천만 원),
 // 5. Compound durations (1시간 30분 / 1분 30초), 6. Signed/unsigned numbers with units
-const NUMERIC_FACT_REGEX =
-  /(?<![\dA-Za-z.,])(?:\d{4}년\s*)?\d{1,2}월\s*\d{1,2}일|(?<![\dA-Za-z.,])(?:오전|오후)\s*\d{1,2}시(?:\s*\d{1,2}분)?(?:\s*(?:KST|UTC|GMT|EST|PST|JST|CET)\b)?|(?<![\dA-Za-z.,])\d{1,2}:\d{2}(?![:\d])(?:\s*(?:KST|UTC|GMT|EST|PST|JST|CET)\b)?|\(\s*\d+(?:[.,]\d+)*\s*(?:억\s*원|천\s*만\s*원|백\s*만\s*원|십\s*만\s*원|만\s*원|천\s*원|원|%p|%)\s*\)|(?<![\dA-Za-z.,\-+−–－＋])(?:(?<=^|[\s([:은는이가을를])[+\-−–－＋]\s*)?(?:\d+(?:[.,]\d+)?\s*억(?:\s*\d+(?:[.,]\d+)?\s*(?:천\s*만|백\s*만|십\s*만|만))?|\d+(?:[.,]\d+)?\s*(?:천\s*만|백\s*만|십\s*만|만|천))\s*원(?![\dA-Za-z%])|(?<![\dA-Za-z.,-])\d+(?:\.\d+)?\s*시간\s*\d+(?:\.\d+)?\s*분(?:\s*\d+(?:\.\d+)?\s*초)?(?![\dA-Za-z%])|(?<![\dA-Za-z.,-])\d+(?:\.\d+)?\s*분\s*\d+(?:\.\d+)?\s*초(?![\dA-Za-z%])|(?<![\dA-Za-z.,\-+−–－＋])(?:(?<=^|[\s([:은는이가을를])[+\-−–－＋]\s*)?v?\d+(?:[.,]\d+)*(?:\s*(?:%p|퍼센트포인트|%|ms|영업일|초|분|시간|일|주|개월|년|만\s*원|억\s*원|원|명|건|개|회|배|KB|MB|GB|TB|차|단계))?(?![\dA-Za-z%])/g;
+const KOREAN_HOURS = ['한', '두', '세', '네', '다섯', '여섯', '일곱', '여덟', '아홉', '열', '열한', '열두'];
+const TZ = '(?:KST|UTC|GMT|EST|PST|JST|CET)';
+const CLOCK_HOUR = '(?:\\d{1,2}|' + KOREAN_HOURS.join('|') + ')';
+const NATIVE_DURATION = '(?<![가-힣A-Za-z0-9])(' + KOREAN_HOURS.join('|') +
+  ')\\s*시간(?:\\s*(?:반|\\d{1,2}\\s*분))?';
+const NATIVE_DURATION_TOKEN = new RegExp('^' + NATIVE_DURATION + '$');
+// Don't read durations ("한 시간") or nouns ("두 시스템", "한 시점") as clocks.
+const CLOCK_END = '(?=$|[^가-힣]|부터|까지|마다|이후|이전|경|쯤|입니다|이다|이며|이고|에|에는|으로|[은는이가을를로와과도만의](?![가-힣]))';
+const KOREAN_CLOCK = '(?:(오전|오후)\\s*)?(' + CLOCK_HOUR + ')\\s*시(?:\\s*(?:(\\d{1,2})\\s*분|반))?' + CLOCK_END;
+const CLOCK = '(?:' + KOREAN_CLOCK + '|(?:(?:오전|오후)\\s*)?\\d{1,2}:\\d{2}(?![:\\d]))';
+const CLOCK_TOKEN = new RegExp('^' + KOREAN_CLOCK + '(?:\\s*(' + TZ + '))?$');
+const TIMEZONE_REGEX = new RegExp('\\b' + TZ + '\\b', 'g');
+const CLOCK_WITH_TZ_STRIP_REGEX = new RegExp(CLOCK + '\\s*' + TZ + '\\b', 'g');
 
-const TIMEZONE_REGEX = /\b(?:KST|UTC|GMT|EST|PST|JST|CET)\b/g;
-const CLOCK_WITH_TZ_STRIP_REGEX =
-  /(?:(?:오전|오후)\s*\d{1,2}시(?:\s*\d{1,2}분)?|\d{1,2}:\d{2})\s*(?:KST|UTC|GMT|EST|PST|JST|CET)\b/g;
+const NUMERIC_FACT_REGEX = new RegExp([
+  /(?<![\dA-Za-z.,])(?:\d{4}년\s*)?\d{1,2}월\s*\d{1,2}일/.source,
+  NATIVE_DURATION,
+  /(?<![\dA-Za-z.,-])\d+\s*시간\s*반(?!복|대)/.source,
+  // A native Korean hour must start a word. Digits can follow particles directly.
+  '(?<![\\dA-Za-z.,])(?=\\d|오[전후]|(?<![가-힣]))' + CLOCK + '(?:\\s*' + TZ + '\\b)?',
+  /\(\s*\d+(?:[.,]\d+)*\s*(?:억\s*원|천\s*만\s*원|백\s*만\s*원|십\s*만\s*원|만\s*원|천\s*원|원|%p|%)\s*\)|(?<![\dA-Za-z.,\-+−–－＋])(?:(?<=^|[\s([:은는이가을를])[+\-−–－＋]\s*)?(?:\d+(?:[.,]\d+)?\s*억(?:\s*\d+(?:[.,]\d+)?\s*(?:천\s*만|백\s*만|십\s*만|만))?|\d+(?:[.,]\d+)?\s*(?:천\s*만|백\s*만|십\s*만|만|천))\s*원(?![\dA-Za-z%])|(?<![\dA-Za-z.,-])\d+(?:\.\d+)?\s*시간\s*\d+(?:\.\d+)?\s*분(?:\s*\d+(?:\.\d+)?\s*초)?(?![\dA-Za-z%])|(?<![\dA-Za-z.,-])\d+(?:\.\d+)?\s*분\s*\d+(?:\.\d+)?\s*초(?![\dA-Za-z%])|(?<![\dA-Za-z.,\-+−–－＋])(?:(?<=^|[\s([:은는이가을를])[+\-−–－＋]\s*)?v?\d+(?:[.,]\d+)*(?:\s*(?:%p|퍼센트포인트|%|ms|영업일|초|분|시간|일|주|개월|년|만\s*원|억\s*원|원|명|건|개|회|배|KB|MB|GB|TB|차|단계))?(?![\dA-Za-z%])/.source,
+].join('|'), 'g');
 
 const TZ_OFFSET_MINUTES = {
   KST: 9 * 60,
@@ -284,8 +303,7 @@ function extractFencedCodeBlocksWithLines(text) {
   return blocks;
 }
 
-function extractInlineCodesWithLines(text) {
-  const parsed = parseMarkdownLines(text);
+function extractInlineCodesWithLines(text, parsed = parseMarkdownLines(text)) {
   const items = []; // { code, lineNo }
   for (const line of parsed) {
     if (!isFactCheckableLine(line)) continue;
@@ -296,8 +314,8 @@ function extractInlineCodesWithLines(text) {
   return items;
 }
 
-function extractMarkdownLinks(text) {
-  const parsed = parseMarkdownLines(text);
+function extractMarkdownLinks(text, parsed = parseMarkdownLines(text)) {
+  if (!/[<\[]/.test(text)) return [];
   const refDefs = new Map(); // refId (lower) -> { id, url, lineNo }
   const usedRefIds = new Set();
 
@@ -330,6 +348,7 @@ function extractMarkdownLinks(text) {
     }
     if (!isFactCheckableLine(line)) continue;
     if (/^\s*\[[^\]]+\]:\s*<?[^\s>]+>?/.test(line.raw)) continue;
+    if (!/[<\[]/.test(line.raw)) continue;
     const withoutInlineCode = line.raw.replace(/`[^`]+`/g, ' ');
     const lineAnchor = buildLineAnchor(line.raw);
 
@@ -433,8 +452,7 @@ function extractMarkdownLinks(text) {
   return links;
 }
 
-function extractMarkdownTables(text) {
-  const parsed = parseMarkdownLines(text);
+function extractMarkdownTables(text, parsed = parseMarkdownLines(text)) {
   const tables = [];
   let curRows = [];
   let currentHeading = '';
@@ -565,20 +583,20 @@ export function canonicalizeNumericToken(rawToken, options = {}) {
     return `utc:${dayShift}d:${uh}:${um}`;
   };
 
-  const hhmm = t.match(/^(\d{1,2}):(\d{2})(?:\s*(KST|UTC|GMT|EST|PST|JST|CET))?$/);
-  if (hhmm) {
-    return formatClockWithTz(Number(hhmm[1]), Number(hhmm[2]), hhmm[3] || '');
-  }
-  const krClock = t.match(/^(오전|오후)\s*(\d{1,2})시(?:\s*(\d{1,2})분)?(?:\s*(KST|UTC|GMT|EST|PST|JST|CET))?$/);
+  const krClock = t.match(CLOCK_TOKEN) ?? t.match(/^(?:(오전|오후)\s*)?(\d{1,2}):(\d{2})(?:\s*(KST|UTC|GMT|EST|PST|JST|CET))?$/);
   if (krClock) {
-    let h = Number(krClock[2]);
-    const min = krClock[3] ? Number(krClock[3]) : 0;
+    let h = /^\d+$/.test(krClock[2]) ? Number(krClock[2]) : KOREAN_HOURS.indexOf(krClock[2]) + 1;
+    const min = krClock[3] ? Number(krClock[3]) : t.includes('반') ? 30 : 0;
+    if (min > 59 || h > 23 || (krClock[1] && (h === 0 || h > 12))) return t;
     if (krClock[1] === '오후' && h < 12) h += 12;
     if (krClock[1] === '오전' && h === 12) h = 0;
     return formatClockWithTz(h, min, krClock[4] || '');
   }
 
   // Compound duration: H시간 M분 (S초) or M분 S초 -> ms
+  const native = t.match(NATIVE_DURATION_TOKEN);
+  if (native) t = t.replace(native[1], String(KOREAN_HOURS.indexOf(native[1]) + 1));
+  t = t.replace(/시간\s*반$/, '시간 30분');
   const hmMatch = t.match(/^(\d+(?:\.\d+)?)\s*시간\s*(\d+(?:\.\d+)?)\s*분(?:\s*(\d+(?:\.\d+)?)\s*초)?$/);
   if (hmMatch) {
     const totalMs =
@@ -676,8 +694,10 @@ function extractBeforeAnchor(body, matchIndex) {
   return '';
 }
 
-function extractNumericEntries(text, options = {}) {
-  const parsed = parseMarkdownLines(text);
+function extractNumericEntries(text, options, lines) {
+  const cached = options.entries.get(text);
+  if (cached) return cached;
+  const parsed = lines ?? parseMarkdownLines(text);
   const entries = [];
   for (const line of parsed) {
     if (!isFactCheckableLine(line)) continue;
@@ -686,14 +706,15 @@ function extractNumericEntries(text, options = {}) {
       const raw = match[0].trim();
       if (!isMeaningfulNumberToken(raw)) continue;
       const anchor = extractBeforeAnchor(body, match.index);
-      entries.push({ raw, canonical: canonicalizeNumericToken(raw, options), anchor, lineNo: line.lineNo });
+      entries.push({ raw, canonical: canonicalizeNumericToken(raw, options), anchor, lineNo: line.lineNo,
+        body, index: match.index, end: match.index + match[0].length });
     }
   }
+  options.entries.set(text, entries);
   return entries;
 }
 
-function extractTimezones(text) {
-  const parsed = parseMarkdownLines(text);
+function extractTimezones(text, parsed = parseMarkdownLines(text)) {
   const zones = [];
   for (const line of parsed) {
     if (!isFactCheckableLine(line)) continue;
@@ -902,32 +923,23 @@ function normalizeAnchorWord(word) {
   return (stripped || cleaned).toLowerCase();
 }
 
-function extractAnchoredNumbers(text, options = {}) {
-  const parsed = parseMarkdownLines(text);
+function extractAnchoredNumbers(text, options) {
   const anchorMap = new Map(); // normalizedAnchor -> { values: Set, lines: Set }
 
-  for (const line of parsed) {
-    if (!isFactCheckableLine(line)) continue;
-    const body = cleanLineForNumericScan(line.raw);
-    for (const match of body.matchAll(NUMERIC_FACT_REGEX)) {
-      const raw = match[0].trim();
-      if (!isMeaningfulNumberToken(raw)) continue;
-      const canonical = canonicalizeNumericToken(raw, options);
-      const before = body.slice(0, match.index).trim();
-      if (!before || /[,.;:!?)\]}]$/.test(before)) continue;
-      const parts = before.split(/[\s(\[]+/);
-      const anchor = normalizeAnchorWord(parts[parts.length - 1]);
-      if (!anchor) continue;
-      if (!anchorMap.has(anchor)) anchorMap.set(anchor, { values: new Set(), lines: new Set() });
-      anchorMap.get(anchor).values.add(canonical);
-      anchorMap.get(anchor).lines.add(line.lineNo);
-    }
+  for (const { body, index, canonical, lineNo } of extractNumericEntries(text, options)) {
+    const before = body.slice(0, index).trim();
+    if (!before || /[,.;:!?)\]}]$/.test(before)) continue;
+    const parts = before.split(/[\s(\[]+/);
+    const anchor = normalizeAnchorWord(parts[parts.length - 1]);
+    if (!anchor) continue;
+    if (!anchorMap.has(anchor)) anchorMap.set(anchor, { values: new Set(), lines: new Set() });
+    anchorMap.get(anchor).values.add(canonical);
+    anchorMap.get(anchor).lines.add(lineNo);
   }
   return anchorMap;
 }
 
-function extractAnchoredInlineCodes(text) {
-  const parsed = parseMarkdownLines(text);
+function extractAnchoredInlineCodes(text, parsed = parseMarkdownLines(text)) {
   const anchorMap = new Map(); // normalizedAnchor -> { values: Set, lines: Set }
 
   for (const line of parsed) {
@@ -948,8 +960,7 @@ function extractAnchoredInlineCodes(text) {
   return anchorMap;
 }
 
-function extractNumericBounds(text, options = {}) {
-  const parsed = parseMarkdownLines(text);
+function extractNumericBounds(text, options) {
   const boundMap = new Map(); // canonicalNum -> { ops: Set, opCounts: Map, raw: string, lines: Set }
 
   const addBound = (canonical, raw, op, lineNo) => {
@@ -962,52 +973,44 @@ function extractNumericBounds(text, options = {}) {
     entry.lines.add(lineNo);
   };
 
-  for (const line of parsed) {
-    if (!isFactCheckableLine(line)) continue;
-    const body = cleanLineForNumericScan(line.raw);
-    for (const match of body.matchAll(NUMERIC_FACT_REGEX)) {
-      const raw = match[0].trim();
-      if (!isMeaningfulNumberToken(raw)) continue;
-      const canonical = canonicalizeNumericToken(raw, options);
+  for (const { body, index, end, raw, canonical, lineNo } of extractNumericEntries(text, options)) {
+    const before = body.slice(0, index).trim();
+    if (before && !/[,.;:!?)\]}]$/.test(before)) {
+      const prevWord = normalizeAnchorWord(before.split(/[\s(\[]+/).pop() || '');
+      if (PREFIX_BOUND_OP[prevWord]) addBound(canonical, raw, PREFIX_BOUND_OP[prevWord], lineNo);
+    }
 
-      const before = body.slice(0, match.index).trim();
-      if (before && !/[,.;:!?)\]}]$/.test(before)) {
-        const prevWord = normalizeAnchorWord(before.split(/[\s(\[]+/).pop() || '');
-        if (PREFIX_BOUND_OP[prevWord]) addBound(canonical, raw, PREFIX_BOUND_OP[prevWord], line.lineNo);
+    const afterRaw = body.slice(end);
+    const after = afterRaw.trim();
+
+    if (/^까지(?:만|는|도)?(?:\s|$|[.,!?)\]])/.test(afterRaw)) {
+      const isSpan = /부터/.test(before);
+      const isReachedLevel =
+        /^까지(?:만|는|도)?\s*(?:상승|급등|오르|올랐|올라|치솟|증가|늘어|내려|하락|떨어)/.test(afterRaw);
+      if (!isSpan && !isReachedLevel) {
+        addBound(canonical, raw, 'lte', lineNo);
       }
+    }
 
-      const afterRaw = body.slice(match.index + match[0].length);
-      const after = afterRaw.trim();
-
-      if (/^까지(?:만|는|도)?(?:\s|$|[.,!?)\]])/.test(afterRaw)) {
-        const isSpan = /부터/.test(before);
-        const isReachedLevel =
-          /^까지(?:만|는|도)?\s*(?:상승|급등|오르|올랐|올라|치솟|증가|늘어|내려|하락|떨어)/.test(afterRaw);
-        if (!isSpan && !isReachedLevel) {
-          addBound(canonical, raw, 'lte', line.lineNo);
-        }
-      }
-
-      if (after) {
-        if (/^(?:을|를)?\s*(?:넘지|넘기지|초과하지)\s*않/.test(after)) {
-          addBound(canonical, raw, 'lte', line.lineNo);
-        } else if (/^안(?:에|에서|으로)(?=\s|$|[.,!?)\]])/.test(after)) {
-          addBound(canonical, raw, 'lte', line.lineNo);
-        } else {
-          const suffixMatch = after.match(
-            /^(이상|이하|이내|초과|미만|이전|이후)(?:이면서|이며|이고|이거나|이나|이면|인데|이라|이다|입니다|인|일|만|은|는|이|가|을|를|의|에|로|으로)?(?=\s|$|[.,!?)\]])/
-          );
-          if (suffixMatch) {
-            addBound(canonical, raw, SUFFIX_BOUND_OP[suffixMatch[1]], line.lineNo);
-          } else if (
-            /^(?:을|를)?\s*(?:넘(?:을|는|으면|어|기|겼|긴|길)|초과(?:하|한|할|하는|하면|했|해|함|된|될|되))|^보다\s*(?:많|큰|크|높)/.test(
-              after
-            )
-          ) {
-            addBound(canonical, raw, 'gt', line.lineNo);
-          } else if (/^(?:에|을|를)?\s*미달(?:하|한|할|하는|하면)|^보다\s*(?:적|작|낮)/.test(after)) {
-            addBound(canonical, raw, 'lt', line.lineNo);
-          }
+    if (after) {
+      if (/^(?:을|를)?\s*(?:넘지|넘기지|초과하지)\s*않/.test(after)) {
+        addBound(canonical, raw, 'lte', lineNo);
+      } else if (/^안(?:에|에서|으로)(?=\s|$|[.,!?)\]])/.test(after)) {
+        addBound(canonical, raw, 'lte', lineNo);
+      } else {
+        const suffixMatch = after.match(
+          /^(이상|이하|이내|초과|미만|이전|이후)(?:이면서|이며|이고|이거나|이나|이면|인데|이라|이다|입니다|인|일|만|은|는|이|가|을|를|의|에|로|으로)?(?=\s|$|[.,!?)\]])/
+        );
+        if (suffixMatch) {
+          addBound(canonical, raw, SUFFIX_BOUND_OP[suffixMatch[1]], lineNo);
+        } else if (
+          /^(?:을|를)?\s*(?:넘(?:을|는|으면|어|기|겼|긴|길)|초과(?:하|한|할|하는|하면|했|해|함|된|될|되))|^보다\s*(?:많|큰|크|높)/.test(
+            after
+          )
+        ) {
+          addBound(canonical, raw, 'gt', lineNo);
+        } else if (/^(?:에|을|를)?\s*미달(?:하|한|할|하는|하면)|^보다\s*(?:적|작|낮)/.test(after)) {
+          addBound(canonical, raw, 'lt', lineNo);
         }
       }
     }
@@ -1028,8 +1031,7 @@ function countModalityInText(text) {
   return { total, byPattern };
 }
 
-function extractModalityCountsWithLines(text) {
-  const parsed = parseMarkdownLines(text);
+function extractModalityCountsWithLines(text, parsed = parseMarkdownLines(text)) {
   const activeLines = parsed.filter((l) => l.kind === 'prose' || l.kind === 'bullet');
   let total = 0;
   const byPattern = {};
@@ -1071,6 +1073,40 @@ function getSentenceModalityProfile(sentence) {
   const hasPos = /수\s*있(?!었)/.test(sentence);
   const total = countModalityInText(sentence).total;
   return { total, hasNeg, hasPos, stems: extractKoreanStems(sentence) };
+}
+
+// Match only sentences sharing a stem. Preserve first-in-document tie breaking.
+function createSentenceMatcher(sentences) {
+  const byStem = new Map();
+  sentences.forEach(({ stems }, index) => {
+    for (const stem of stems) {
+      if (!byStem.has(stem)) byStem.set(stem, []);
+      byStem.get(stem).push(index);
+    }
+  });
+  const cache = new Map();
+  return stems => {
+    const key = [...stems].join('|');
+    if (cache.has(key)) return cache.get(key);
+    const overlaps = new Map();
+    for (const stem of stems) {
+      for (const index of byStem.get(stem) ?? []) {
+        overlaps.set(index, (overlaps.get(index) ?? 0) + 1);
+      }
+    }
+    let best = -1;
+    let score = 0;
+    for (const [index, count] of overlaps) {
+      const ratio = count / Math.min(stems.size, sentences[index].stems.size);
+      if (ratio > score || (ratio === score && index < best)) {
+        best = index;
+        score = ratio;
+      }
+    }
+    const match = score >= 0.4 ? sentences[best] : null;
+    cache.set(key, match);
+    return match;
+  };
 }
 
 function extractBaselineDateStems(text) {
@@ -1213,7 +1249,7 @@ function hunkOverlapsRange(h, start, end) {
 function extractNumericUnit(rawToken) {
   const t = rawToken.trim().replace(/,/g, '');
   if (/월\s*\d{1,2}일$/.test(t)) return 'date';
-  if (/^(?:오전|오후)\s*\d|^\d{1,2}:\d{2}$/.test(t)) return 'clock';
+  if (CLOCK_TOKEN.test(t) || /^(?:(?:오전|오후)\s*)?\d{1,2}:\d{2}/.test(t)) return 'clock';
   const m = t.match(/(%p|퍼센트포인트|%|ms|영업일|초|분|시간|일|주|개월|년|만\s*원|억\s*원|원|명|건|개|회|배|KB|MB|GB|TB|차|단계)$/);
   if (!m) return '';
   return m[1].replace(/\s+/g, '');
@@ -1236,20 +1272,91 @@ function countWordOccurrences(text, word) {
 }
 
 export function verifyEdit(originalText, editedText, options = {}) {
-  const mode = options.mode || 'light';
+  return verifyHunks(originalText, editedText, options, computeDiffHunks(originalText, editedText));
+}
+
+export function createSemanticTemplate(original, edited, { redact = false } = {}) {
+  const hunks = computeDiffHunks(original, edited);
+  return reviewTemplate(original, edited, parseMarkdownLines(original), parseMarkdownLines(edited), hunks, redact);
+}
+
+const RESTORABLE = new Set([
+  'ENTITY_CHANGED', 'PROTECTED_TERM_CHANGED', 'MODALITY_DRIFT', 'UNSUPPORTED_CLAIM_ADDED',
+  'CLAIM_REMOVED', 'MISSING_FACT_OR_CODE', 'NUMBER_CONTEXT_SWAP', 'BOUND_OR_POLARITY_FLIP',
+  'OBLIGATION_OR_LOGIC_DRIFT', 'STYLE_INTRODUCED',
+]);
+
+// Restore only isolated sentences. Structural changes and uncertain alignment
+// stay in the report for manual review. Never write to either input file.
+export function restoreEdit(original, edited, options = {}) {
+  // Restoration creates a different document. Review the final candidate separately.
+  if (options.semanticReview !== undefined || options.requireSemantic) throw new Error('INVALID_ARGUMENTS');
+  const hunks = computeDiffHunks(original, edited);
+  const initial = verifyHunks(original, edited, options, hunks);
+  const unchanged = { ...initial, candidate: edited,
+    recovery: { initialVerdict: initial.verdict, restoredLines: [] } };
+  const targets = [...initial.errors, ...initial.notices].filter(item => RESTORABLE.has(item.code));
+  if (!targets.length) return unchanged;
+  const before = parseMarkdownLines(original);
+  const after = parseMarkdownLines(edited);
+  const parts = edited.split(/(\r?\n)/);
+  const restored = new Set();
+  let attempts = 0;
+  for (const h of hunks) {
+    if (!h.removed.length || h.removed.length !== h.added.length) continue;
+    for (let i = 0; i < h.removed.length; i++) {
+      const origLine = h.origStart + i;
+      const editLine = h.editStart + i;
+      const a = before[origLine - 1], b = after[editLine - 1];
+      if (a.kind !== 'prose' || b.kind !== 'prose' || a.heading !== b.heading) continue;
+      if (a.raw.length + b.raw.length > 4000 || /[`<>|\[\]*]|(?<!\w)_|_(?!\w)/.test(a.raw + ' ' + b.raw)) continue;
+      const codes = new Set(targets.filter(item =>
+        item.lines?.includes(origLine) || item.editLines?.includes(editLine)).map(item => item.code));
+      if (!codes.size) continue;
+      const old = a.raw.split(/(?<=[.!?])(\s+)/);
+      const next = b.raw.split(/(?<=[.!?])(\s+)/);
+      if (old.length !== next.length) continue;
+      for (let j = 0; j < old.length; j += 2) {
+        if (old[j] === next[j] || !old[j].trim() || !next[j].trim()) continue;
+        if (++attempts > 32) return unchanged;
+        const words = new Set(old[j].match(/[가-힣A-Za-z]{2,}/g));
+        if (!(next[j].match(/[가-힣A-Za-z]{2,}/g) ?? []).some(w => words.has(w))) continue;
+        const local = verifyEdit(old[j], next[j], options);
+        if (![...local.errors, ...local.notices].some(item => codes.has(item.code))) continue;
+        next[j] = old[j];
+        restored.add(editLine);
+      }
+      if (restored.has(editLine)) {
+        const bom = editLine === 1 && edited.startsWith('\uFEFF') ? '\uFEFF' : '';
+        parts[(editLine - 1) * 2] = bom + next.join('');
+      }
+    }
+  }
+  if (!restored.size) return unchanged;
+  const candidate = parts.join('');
+  const final = verifyEdit(original, candidate, options);
+  // Only offer a revision that clears all blocking checks without adding new warnings.
+  if (!final.passed || final.notices.some(n => !initial.notices.some(prev => prev.code === n.code))) return unchanged;
+  return { ...final, candidate, recovery: { initialVerdict: initial.verdict, restoredLines: [...restored] } };
+}
+
+function verifyHunks(originalText, editedText, options, diffHunks) {
   const profile = options.profile || 'auto';
   const binaryStorage = /1,024\s*KB|1024\s*KB/i.test(originalText);
-  const numOpts = { binaryStorage };
-
-  const origAnalysis = analyzeDocument(originalText, { profile });
-  const editAnalysis = analyzeDocument(editedText, { profile });
+  // Scope all reuse to this verification. Never retain documents between requests.
+  const origLines = parseMarkdownLines(originalText);
+  const editLines = originalText === editedText ? origLines : parseMarkdownLines(editedText);
+  const numOpts = { binaryStorage, entries: new Map() };
+  const origAnalysis = analyzeParsedDocument(originalText, origLines, { profile });
+  const editAnalysis = origLines === editLines ? origAnalysis : analyzeParsedDocument(editedText, editLines, { profile });
+  const mode = options.mode === 'auto' ? origAnalysis.recommendation.mode : options.mode ?? 'light';
+  if (!Object.hasOwn(EDIT_LIMITS, mode)) throw new Error('INVALID_ARGUMENTS');
 
   const errors = [];
   const notices = [];
-  const diffHunks = computeDiffHunks(originalText, editedText);
 
   // 1. Inline code preservation
-  const origCodeItems = extractInlineCodesWithLines(originalText);
+  const origCodeItems = extractInlineCodesWithLines(originalText, origLines);
   const missingCodeMap = new Map();
   for (const item of origCodeItems) {
     if (!editedText.includes(item.code)) {
@@ -1275,8 +1382,8 @@ export function verifyEdit(originalText, editedText, options = {}) {
 
   // 1b. Inline code context swap ("기본값은 `false`다 ... `true`" -> "기본값은 `true`다 ... `false`")
   const origCodeSet = new Set(origCodeItems.map((i) => i.code));
-  const origCodeAnchors = extractAnchoredInlineCodes(originalText);
-  const editCodeAnchors = extractAnchoredInlineCodes(editedText);
+  const origCodeAnchors = extractAnchoredInlineCodes(originalText, origLines);
+  const editCodeAnchors = extractAnchoredInlineCodes(editedText, editLines);
   const swappedCodes = [];
   const swappedCodeLines = new Set();
   for (const [anchor, origInfo] of origCodeAnchors.entries()) {
@@ -1352,16 +1459,21 @@ export function verifyEdit(originalText, editedText, options = {}) {
   }
 
   // 1d. Markdown & HTML link destination preservation + context-bound (heading/label) URL swap detection
-  const origLinks = extractMarkdownLinks(originalText);
-  const editLinks = extractMarkdownLinks(editedText);
+  const origLinks = extractMarkdownLinks(originalText, origLines);
+  const editLinks = extractMarkdownLinks(editedText, editLines);
   if (origLinks.length > 0) {
     const editUrlCounts = new Map();
     for (const l of editLinks) {
       editUrlCounts.set(l.url, (editUrlCounts.get(l.url) || 0) + 1);
     }
+    const hunkByLine = new Map();
+    for (const h of diffHunks) {
+      if (h.origStart === null) continue;
+      for (let line = h.origStart; line <= h.origEnd; line++) hunkByLine.set(line, h);
+    }
     const linkMeta = origLinks.map((l) => {
-      const usageHunk = diffHunks.find((h) => hunkContainsLine(h, l.lineNo)) || null;
-      const refHunk = l.refLineNo ? diffHunks.find((h) => hunkContainsLine(h, l.refLineNo)) || null : null;
+      const usageHunk = hunkByLine.get(l.lineNo);
+      const refHunk = hunkByLine.get(l.refLineNo);
       const activeHunk = usageHunk || refHunk;
       const effectiveLine = !usageHunk && refHunk ? l.refLineNo : l.lineNo;
       return { link: l, activeHunk, effectiveLine };
@@ -1379,10 +1491,15 @@ export function verifyEdit(originalText, editedText, options = {}) {
       }
     });
     // Pass 2: links inside a diff hunk whose exact URL still appears in that SAME hunk's added text
+    const linksByHunk = new Map();
     linkMeta.forEach((m, idx) => {
       if (resolvedLinkIdx.has(idx) || !m.activeHunk) return;
-      const addedChunk = m.activeHunk.added.join('\n');
-      const addedUrls = new Set(extractMarkdownLinks(addedChunk).map((a) => a.url));
+      if (!linksByHunk.has(m.activeHunk)) {
+        const addedChunk = m.activeHunk.added.join('\n');
+        const addedUrls = new Set(extractMarkdownLinks(addedChunk).map((a) => a.url));
+        linksByHunk.set(m.activeHunk, { addedChunk, addedUrls });
+      }
+      const { addedChunk, addedUrls } = linksByHunk.get(m.activeHunk);
       const sameHunkKeepsUrl = addedUrls.has(m.link.url) || addedChunk.includes(m.link.url);
       if (sameHunkKeepsUrl) {
         const rem = editUrlCounts.get(m.link.url) || 0;
@@ -1481,8 +1598,8 @@ export function verifyEdit(originalText, editedText, options = {}) {
   }
 
   // 1e. Markdown table deletion, cross-table swap, and split-table preservation check
-  const origTables = extractMarkdownTables(originalText);
-  const editTables = extractMarkdownTables(editedText);
+  const origTables = extractMarkdownTables(originalText, origLines);
+  const editTables = extractMarkdownTables(editedText, editLines);
   if (origTables.length > 0) {
     const cellValuesEquivalent = (a, b) => {
       if (a.trim() === b.trim()) return true;
@@ -1604,8 +1721,8 @@ export function verifyEdit(originalText, editedText, options = {}) {
   }
 
   // 2. Numeric / date / sign / %p / 영업일 / clock / storage / timezone preservation (global + per-hunk occurrence-exact)
-  const origNumEntries = extractNumericEntries(originalText, numOpts);
-  const editNumEntries = extractNumericEntries(editedText, numOpts);
+  const origNumEntries = extractNumericEntries(originalText, numOpts, origLines);
+  const editNumEntries = extractNumericEntries(editedText, numOpts, editLines);
   const origNumCounts = countCanonicalTokens(origNumEntries);
   const editNumCounts = countCanonicalTokens(editNumEntries);
   const editNumSet = new Set(editNumEntries.map((e) => e.canonical));
@@ -1665,8 +1782,8 @@ export function verifyEdit(originalText, editedText, options = {}) {
   }
 
   // Timezone preservation (KST -> UTC, global + per-hunk occurrence drop)
-  const origTzs = extractTimezones(originalText);
-  const editTzEntries = extractTimezones(editedText);
+  const origTzs = extractTimezones(originalText, origLines);
+  const editTzEntries = extractTimezones(editedText, editLines);
   const origTzCounts = new Map();
   for (const z of origTzs) origTzCounts.set(z.tz, (origTzCounts.get(z.tz) || 0) + 1);
   const editTzCounts = new Map();
@@ -2028,8 +2145,8 @@ export function verifyEdit(originalText, editedText, options = {}) {
   }
 
   // 3. Modality / uncertainty / condition preservation
-  const origModality = extractModalityCountsWithLines(originalText);
-  const editModality = extractModalityCountsWithLines(editedText);
+  const origModality = extractModalityCountsWithLines(originalText, origLines);
+  const editModality = extractModalityCountsWithLines(editedText, editLines);
   let modalityFailed = false;
   if (origModality.total >= 1) {
     const retention = editModality.total / origModality.total;
@@ -2072,6 +2189,8 @@ export function verifyEdit(originalText, editedText, options = {}) {
         continue;
       }
 
+      // Every alignment warning requires a positive or negative "수 있/없" target.
+      if (!removedText.includes('수') && !addedText.includes('수')) continue;
       const stripTags = (t) => t.replace(/`?\[(?:확인\s*필요|근거\s*필요)[^\]]*\]`?/g, '').trim();
       const remSents = splitSentencesForAlignment(stripTags(removedText))
         .map((text) => ({ text, ...getSentenceModalityProfile(text) }))
@@ -2083,22 +2202,10 @@ export function verifyEdit(originalText, editedText, options = {}) {
       if (remSents.length >= 2 && addSents.length >= 2) {
         const lostTargets = [];
         const gainedTargets = [];
+        const matchSentence = createSentenceMatcher(addSents);
         for (const rs of remSents) {
-          let bestMatch = null;
-          let bestRatio = 0;
-          for (const as of addSents) {
-            let overlap = 0;
-            for (const st of rs.stems) {
-              if (as.stems.has(st)) overlap++;
-            }
-            const denom = Math.max(1, Math.min(rs.stems.size, as.stems.size));
-            const ratio = overlap / denom;
-            if (overlap >= 1 && ratio > bestRatio) {
-              bestRatio = ratio;
-              bestMatch = as;
-            }
-          }
-          if (!bestMatch || bestRatio < 0.4) continue;
+          const bestMatch = matchSentence(rs.stems);
+          if (!bestMatch) continue;
 
           if ((rs.hasNeg && bestMatch.hasPos) || (rs.hasPos && bestMatch.hasNeg)) {
             driftedHunks.push({ line: h.origStart, reason: `긍정·부정 반전 ("${rs.text}" → "${bestMatch.text}")` });
@@ -2146,11 +2253,11 @@ export function verifyEdit(originalText, editedText, options = {}) {
   }
 
   // 5. Anti-2nd-Order AI Tic check
-  const editActiveText = parseMarkdownLines(editedText)
+  const editActiveText = editLines
     .filter((l) => l.kind === 'prose' || l.kind === 'bullet')
     .map((l) => l.cleaned)
     .join('\n');
-  const origActiveText = parseMarkdownLines(originalText)
+  const origActiveText = origLines
     .filter((l) => l.kind === 'prose' || l.kind === 'bullet')
     .map((l) => l.cleaned)
     .join('\n');
@@ -2175,19 +2282,24 @@ export function verifyEdit(originalText, editedText, options = {}) {
   }
 
   // 6. Cliché / warning regression check
-  if (editAnalysis.warnings.length > origAnalysis.warnings.length) {
+  // Contextual style hints have their own severity policy in assessQuality.
+  const baseline = origAnalysis.warnings.filter(w => w.source !== 'style');
+  const current = editAnalysis.warnings.filter(w => w.source !== 'style');
+  if (current.length > baseline.length) {
     errors.push({
       code: 'CLICHE_REGRESSION',
-      message: `수정 후 진단 경고가 오히려 증가했습니다 (${origAnalysis.warnings.length}개 → ${editAnalysis.warnings.length}개).`,
-      newWarnings: editAnalysis.warnings.map((w) => w.code),
+      editLines: [...new Set(current.filter(w => !baseline.some(o => o.code === w.code))
+        .flatMap(w => w.lines ?? []))],
+      message: `수정 후 기본 진단 경고가 증가했습니다 (${baseline.length}개 → ${current.length}개).`,
+      newWarnings: current.map((w) => w.code),
     });
   }
 
   // 7. Light-mode heading preservation using 2-pass LCS-aware multiset matching
   // Pass 1 consumes headings untouched by diffHunks so duplicate headings blame the exact changed line!
   if (mode === 'light') {
-    const origHeadingItems = parseMarkdownLines(originalText).filter((l) => l.kind === 'heading');
-    const editHeadingItems = parseMarkdownLines(editedText).filter((l) => l.kind === 'heading');
+    const origHeadingItems = origLines.filter((l) => l.kind === 'heading');
+    const editHeadingItems = editLines.filter((l) => l.kind === 'heading');
 
     if (origHeadingItems.length >= 2) {
       const editCounts = new Map();
@@ -2401,21 +2513,11 @@ export function verifyEdit(originalText, editedText, options = {}) {
         .filter((s) => s.stems.size > 0);
       if (remSents.length >= 2 && addSents.length >= 2) {
         const gainedTokens = [];
+        const matchSentence = createSentenceMatcher(addSents);
         for (const rs of remSents) {
           if (rs.total > 0) continue;
-          let bestMatch = null;
-          let bestRatio = 0;
-          for (const as of addSents) {
-            let overlap = 0;
-            for (const st of rs.stems) if (as.stems.has(st)) overlap++;
-            const denom = Math.max(1, Math.min(rs.stems.size, as.stems.size));
-            const ratio = overlap / denom;
-            if (overlap >= 1 && ratio > bestRatio) {
-              bestRatio = ratio;
-              bestMatch = as;
-            }
-          }
-          if (bestMatch && bestRatio >= 0.4 && bestMatch.hedges.length > 0) {
+          const bestMatch = matchSentence(rs.stems);
+          if (bestMatch && bestMatch.hedges.length > 0) {
             gainedTokens.push(...bestMatch.hedges);
           }
         }
@@ -2437,13 +2539,38 @@ export function verifyEdit(originalText, editedText, options = {}) {
     });
   }
 
-  const verdict = errors.length > 0 ? 'ERROR' : notices.length > 0 ? 'WARNING' : 'PASS';
+  if (originalText !== editedText) {
+    // Cancel unchanged rows before counting repeated names. A heading or code
+    // fence edit may change a row's eligibility without changing its text.
+    const factLines = (lines, other) => lines
+      .filter((line, i) => isFactCheckableLine(line) &&
+        (line.raw !== other[i]?.raw || !isFactCheckableLine(other[i])))
+      .map(({ lineNo, raw }) => ({
+        lineNo, text: cleanLineForNumericScan(raw).replace(/\[(?:확인|근거)\s*필요[^\]]*\]/g, '').replace(/\*\*/g, ''),
+      }));
+    const meaning = reviewMeaning(factLines(origLines, editLines), factLines(editLines, origLines), options.protect);
+    errors.push(...meaning.errors);
+    notices.push(...meaning.notices);
+  }
+  const quality = assessQuality(origLines, editLines, origAnalysis, editAnalysis, mode);
+  errors.push(...quality.errors);
+  notices.push(...quality.notices);
+  const verdictOf = () => errors.length ? 'ERROR' : notices.length ? 'WARNING' : 'PASS';
+  const ruleVerdict = verdictOf();
+  const semantic = assessSemantic(originalText, editedText, origLines, editLines, diffHunks, options);
+  errors.push(...semantic.errors);
+  notices.push(...semantic.notices);
+  const verdict = verdictOf();
 
   return {
     passed: errors.length === 0,
     verdict,
     mode,
+    ...(semantic.checks.length ? { semanticChecks: semantic.checks } : {}),
     summary: {
+      ruleVerdict,
+      semantic: semantic.summary,
+      quality: quality.summary,
       originalWarnings: origAnalysis.warnings.length,
       editedWarnings: editAnalysis.warnings.length,
       originalClicheHits: origAnalysis.metrics.clicheHits,
@@ -2461,15 +2588,46 @@ export function verifyEdit(originalText, editedText, options = {}) {
  * Compute minimal line-level diff hunks using LCS (zero external dependencies).
  */
 export function computeDiffHunks(originalText, editedText) {
+  checkSize(originalText);
+  checkSize(editedText);
   const a = originalText.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').split('\n');
   const b = editedText.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').split('\n');
   const m = a.length;
   const n = b.length;
 
-  const dp = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
+  if ((m + 1) * (n + 1) > MAX_CELLS) throw new RangeError('DIFF_TOO_LARGE');
+  if (originalText === editedText) return [];
+
+  // A common subsequence of length k bounds every optimal path to at most
+  // m-k deletions and n-k insertions. Keep the original deletion-first tie rule.
+  const ids = new Map();
+  const left = a.map(line => {
+    if (!ids.has(line)) ids.set(line, ids.size + 1);
+    return ids.get(line);
+  });
+  const right = b.map(line => ids.get(line) ?? 0);
+  let aligned = 0;
+  for (let i = 0; i < Math.min(m, n); i++) if (left[i] === right[i]) aligned++;
+  let prefix = 0;
+  while (prefix < Math.min(m, n) && left[prefix] === right[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < Math.min(m, n) - prefix && left[m - 1 - suffix] === right[n - 1 - suffix]) suffix++;
+  const k = Math.max(aligned, prefix + suffix);
+  if (k === m && k === n) return [];
+  const deletions = m - k;
+  const insertions = n - k;
+  // A zero sentinel on either side makes out-of-band neighbors safe.
+  const stride = Math.min(n, deletions + insertions + 1) + 2;
+  const offsets = new Int32Array(m + 1);
+  for (let i = 0; i <= m; i++) offsets[i] = i * stride + 1 - Math.max(0, i - deletions);
+  // The input line limit keeps all LCS lengths below 65536.
+  const dp = new Uint16Array((m + 1) * stride);
   for (let i = m - 1; i >= 0; i--) {
-    for (let j = n - 1; j >= 0; j--) {
-      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    const row = offsets[i];
+    const next = offsets[i + 1];
+    const first = Math.max(0, i - deletions);
+    for (let j = Math.min(n - 1, i + insertions); j >= first; j--) {
+      dp[row + j] = left[i] === right[j] ? dp[next + j + 1] + 1 : Math.max(dp[next + j], dp[row + j + 1]);
     }
   }
 
@@ -2481,7 +2639,7 @@ export function computeDiffHunks(originalText, editedText) {
       ops.push({ type: 'equal', origLine: i + 1, editLine: j + 1, text: a[i] });
       i++;
       j++;
-    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+    } else if (dp[offsets[i + 1] + j] >= dp[offsets[i] + j + 1]) {
       ops.push({ type: 'del', origLine: i + 1, text: a[i] });
       i++;
     } else {
@@ -2787,17 +2945,16 @@ function collectHunkHighlightTokens(h, numOpts) {
   return { removedTokens, addedTokens };
 }
 
-function highlightTokensInMarkdownLine(line, tokens) {
-  if (!tokens || tokens.length === 0) return line;
-  const trimmed = line.trim();
-  if (/^(`{3,}|~{3,})/.test(trimmed)) return line;
-
+function compileHighlights(tokens) {
   const sorted = [...new Set(tokens.filter((t) => t && t.trim().length > 0))].sort((a, b) => b.length - a.length);
-  if (sorted.length === 0) return line;
+  if (sorted.length === 0) return null;
 
   const escaped = sorted.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  const tokenRegex = new RegExp(`(?<![\\dA-Za-z*])(?:${escaped.join('|')})(?![\\dA-Za-z*])`, 'g');
+  return new RegExp(`(?<![\\dA-Za-z*])(?:${escaped.join('|')})(?![\\dA-Za-z*])`, 'g');
+}
 
+function highlightTokensInMarkdownLine(line, tokenRegex) {
+  if (!tokenRegex || /^(`{3,}|~{3,})/.test(line.trim())) return line;
   // Protect inline code, markdown links, and existing bold spans from mutation
   const parts = line.split(/(`[^`]+`|\[[^\]]+\]\([^)]+\)|\*\*[^*]+\*\*)/g);
   return parts
@@ -2809,9 +2966,12 @@ function highlightTokensInMarkdownLine(line, tokens) {
 }
 
 export function formatComparisonMarkdown(originalText, editedText, report) {
-  const hunks = computeDiffHunks(originalText, editedText);
+  return renderComparison(originalText, editedText, report, computeDiffHunks(originalText, editedText));
+}
+
+function renderComparison(originalText, editedText, report, hunks) {
   const binaryStorage = /1,024\s*KB|1024\s*KB/i.test(originalText);
-  const numOpts = { binaryStorage };
+  const numOpts = { binaryStorage, entries: new Map() };
   const origFences = extractFencedCodeBlocksWithLines(originalText);
   const editFences = extractFencedCodeBlocksWithLines(editedText);
   const isLineInFences = (lineNo, fences) =>
@@ -2830,6 +2990,13 @@ export function formatComparisonMarkdown(originalText, editedText, report) {
       ` | [확인 필요] ${s.verifyTagCount}개`
   );
 
+  lines.push('- 규칙 검사 **' + (s.ruleVerdict ?? report.verdict) + '** · 의미 검토 **' + (s.semantic?.status ?? 'NOT_CHECKED') + '**' +
+    (s.semantic?.matched !== undefined ? ' · 연결 ' + s.semantic.matched + '건 · 미검토 ' + s.semantic.uncovered + '문장' : ''));
+  if (s.quality) {
+    const q = s.quality;
+    lines.push(`- 어절 변경률 ${(q.wordChangeRate * 100).toFixed(1)}% · 원문 문장 수정률 ${(q.sentenceTouchRate * 100).toFixed(1)}%`);
+    lines.push(`- 진단 유형별 변화 — 해소 ${q.resolved.length}개 · 새로 발생 ${q.introduced.length}개 · 남은 유형 ${q.remaining.length}개`);
+  }
   if (report.errors.length > 0) {
     lines.push('');
     lines.push('### 검토 필요 항목 (ERROR)');
@@ -2885,7 +3052,10 @@ export function formatComparisonMarkdown(originalText, editedText, report) {
     const flagTag = hunkErrors.length > 0 ? ' [검토 필요]' : hunkNotices.length > 0 ? ' [참고 경고]' : '';
     lines.push(`### 변경 ${idx + 1} (${loc})${flagTag}`);
 
-    const highlights = isFlagged ? collectHunkHighlightTokens(h, numOpts) : { removedTokens: [], addedTokens: [] };
+    const needsHighlights = isFlagged && (hunkErrors.length || hunkNotices.some(n => n.code !== 'OVER_EDIT'));
+    const highlights = needsHighlights ? collectHunkHighlightTokens(h, numOpts) : { removedTokens: [], addedTokens: [] };
+    const removedRegex = compileHighlights(highlights.removedTokens);
+    const addedRegex = compileHighlights(highlights.addedTokens);
 
     const removedBody = h.removed
       .map((text, offset) => ({ text, lineNo: h.origStart !== null ? h.origStart + offset : null }))
@@ -2899,7 +3069,7 @@ export function formatComparisonMarkdown(originalText, editedText, report) {
       for (const r of removedBody) {
         const rendered =
           isFlagged && !isLineInFences(r.lineNo, origFences)
-            ? highlightTokensInMarkdownLine(r.text, highlights.removedTokens)
+            ? highlightTokensInMarkdownLine(r.text, removedRegex)
             : r.text;
         lines.push(`  > ${rendered}`);
       }
@@ -2912,7 +3082,7 @@ export function formatComparisonMarkdown(originalText, editedText, report) {
       for (const a of addedBody) {
         const rendered =
           isFlagged && !isLineInFences(a.lineNo, editFences)
-            ? highlightTokensInMarkdownLine(a.text, highlights.addedTokens)
+            ? highlightTokensInMarkdownLine(a.text, addedRegex)
             : a.text;
         lines.push(`  > ${rendered}`);
       }
@@ -2935,7 +3105,10 @@ export function formatComparisonMarkdown(originalText, editedText, report) {
 }
 
 export function formatUnifiedDiff(originalText, editedText) {
-  const hunks = computeDiffHunks(originalText, editedText);
+  return renderDiff(computeDiffHunks(originalText, editedText));
+}
+
+function renderDiff(hunks) {
   if (hunks.length === 0) return 'No changes.';
 
   const out = [];
@@ -2953,33 +3126,50 @@ export function formatUnifiedDiff(originalText, editedText) {
 
 // CLI entrypoint
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
-  const args = process.argv.slice(2);
-  const valueFlags = new Set(['--mode', '--profile', '--format']);
-  const positional = args.filter((a, idx) => !a.startsWith('--') && !valueFlags.has(args[idx - 1]));
-  if (positional.length < 2 || args.includes('--help') || args.includes('-h')) {
-    console.error(
-      'Usage: node scripts/verify_edit.mjs <original.md> <edited.md> [--mode light|balanced|deep] [--format json|markdown|diff]'
-    );
-    process.exit(positional.length >= 2 ? 0 : 1);
+if (isMain) runCli((args) => {
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log('Usage: node scripts/verify_edit.mjs <original.md> <edited.md> [--mode auto|light|balanced|deep] [--profile auto|tech-spec|business-doc|tech-blog|academic|column|general] [--protect term] [--restore (JSON only)] [--format json|markdown|diff] [--redact] [--semantic-template | --semantic-review review.json] [--require-semantic]');
+    return;
   }
-  const modeIdx = args.indexOf('--mode');
-  const mode = modeIdx !== -1 ? args[modeIdx + 1] : 'light';
-  const profileIdx = args.indexOf('--profile');
-  const profile = profileIdx !== -1 ? args[profileIdx + 1] : 'auto';
-  const formatIdx = args.indexOf('--format');
-  const format = formatIdx !== -1 ? args[formatIdx + 1] : 'json';
+  const { positional, values: { profile, redact, mode, format, protect, restore,
+    'semantic-template': template, 'semantic-review': reviewPath, 'require-semantic': requireSemantic } } = parseCli(args, 2);
+  const orig = readDocument(positional[0]);
+  const edit = readDocument(positional[1]);
+  if (template) {
+    console.log(JSON.stringify(createSemanticTemplate(orig, edit, { redact })));
+    return;
+  }
+  const options = { mode, profile, protect, requireSemantic };
+  if (reviewPath) {
+    const raw = readDocument(reviewPath);
+    try {
+      options.semanticReview = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    } catch {
+      throw new Error('INVALID_SEMANTIC_JSON');
+    }
+  }
+  const hunks = restore ? null : computeDiffHunks(orig, edit);
+  const result = restore ? restoreEdit(orig, edit, options) : verifyHunks(orig, edit, options, hunks);
 
-  const orig = fs.readFileSync(positional[0], 'utf8');
-  const edit = fs.readFileSync(positional[1], 'utf8');
-  const result = verifyEdit(orig, edit, { mode, profile });
-
-  if (format === 'markdown') {
-    console.log(formatComparisonMarkdown(orig, edit, result));
+  if (redact) {
+    const { passed, verdict, summary, errors, notices } = result;
+    const safe = { passed, verdict, summary, errors: redactFindings(errors), notices: redactFindings(notices) };
+    if (restore) safe.recovery = result.recovery;
+    if (format === 'markdown' || format === 'diff') {
+      const locations = hunks.map(h =>
+        `@@ -${h.origStart ?? 0},${h.removed.length} +${h.editStart ?? 0},${h.added.length} @@`);
+      const findings = [...safe.errors, ...safe.notices].map(f =>
+        `- ${f.code} ${f.lines.join(', ')}${f.editLines?.length ? ' → ' + f.editLines.join(', ') : ''}`);
+      console.log([`# ${verdict} [REDACTED]`, '규칙 검사 ' + summary.ruleVerdict + ' · 의미 검토 ' + summary.semantic.status, ...findings, ...locations].join('\n\n'));
+    } else {
+      console.log(JSON.stringify(safe, null, 2));
+    }
+  } else if (format === 'markdown') {
+    console.log(renderComparison(orig, edit, result, hunks));
   } else if (format === 'diff') {
-    console.log(formatUnifiedDiff(orig, edit));
+    console.log('# ' + result.verdict + ' · 규칙 검사 ' + result.summary.ruleVerdict + ' · 의미 검토 ' + result.summary.semantic.status + '\n' + renderDiff(hunks));
   } else {
     console.log(JSON.stringify(result, null, 2));
   }
-  process.exit(result.passed ? 0 : 2);
-}
+  process.exitCode = result.passed ? 0 : 2;
+});
